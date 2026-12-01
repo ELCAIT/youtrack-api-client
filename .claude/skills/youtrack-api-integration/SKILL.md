@@ -63,13 +63,15 @@ when YouTrack also exposes it under `/api/...`.
     sometimes proxying to Hub, behavior varies by YouTrack version)
   - `hub/api/rest/users`, `hub/api/rest/usergroups` (Hub's REST surface
     directly)
-  Different YouTrack/Hub version combinations support different subsets of
-  these with different verbs (POST vs PUT) for the same logical operation.
-  The client does **not** pick one and document a minimum version — it tries
-  a prioritized list of endpoint variants and falls through on 404/405. See
-  `AddUserToGroup` and `DeleteGroup` for the established pattern before adding
-  a new membership-style call; extend the attempts list rather than picking
-  a single URL.
+  Prefer YouTrack's own documented `api/...` endpoint when one exists: since
+  2026.1 the YouTrack REST API covers users, groups and access management, and
+  JetBrains steers callers away from Hub REST for it. `AddUserToGroup`/
+  `RemoveUserFromGroup` show why: they used to try up to 15 Hub endpoint
+  variants, none of which accepts a YouTrack id, so they failed on every
+  version until they moved to `api/groups/{id}/ownUsers`, which takes both id
+  formats. Only fall back to a list of endpoint variants (see `DeleteGroup`)
+  when a live instance shows the documented endpoint is missing — and test each
+  variant with the ids callers really pass before adding it.
 - **Delete often requires a `successor`.** Hub enforces referential integrity
   on users/groups: deleting one requires a `successor` query parameter naming
   who/what inherits its memberships or ownership. Look for a `successor`
