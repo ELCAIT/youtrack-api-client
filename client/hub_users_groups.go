@@ -4,7 +4,6 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
-	"errors"
 	"fmt"
 	"net/http"
 	"net/url"
@@ -18,25 +17,15 @@ const (
 	hubUserLifecycleFields   = "fields=id,ringId,login,fullName,email,banned,$type"
 	hubAllUsersNoFields      = "%s/%s"
 	hubSpecificUserPath      = "%s/%s/%s?%s"
-	hubGroupUsersPathFormat  = "%s/%s/%s/users?%s"
-	hubGroupUsersNoFields    = "%s/%s/%s/users"
-	hubGroupUserPathFormat   = "%s/%s/%s/users/%s"
-	hubUserGroupPathFormat   = "%s/%s/%s/groups/%s"
-	ringIDFields             = "fields=ringId"
-	groupOwnUsersFields      = "fields=ownUsers(id,ringId)"
+	groupOwnUsersPathFormat  = "%s/%s/%s/ownUsers"
+	groupOwnUserPathFormat   = "%s/%s/%s/ownUsers/%s"
 )
 
-func isRetryableMembershipEndpointError(err error) bool {
-	if err == nil {
-		return false
-	}
-
-	var httpErr *HTTPError
-	if !errors.As(err, &httpErr) {
-		return false
-	}
-
-	return httpErr.StatusCode == http.StatusNotFound || httpErr.StatusCode == http.StatusMethodNotAllowed
+// groupMemberRef is the body of a group membership add: a user given by its
+// YouTrack id or, when only the Hub id is known, by its ringId.
+type groupMemberRef struct {
+	ID     string `json:"id,omitempty"`
+	RingID string `json:"ringId,omitempty"`
 }
 
 // isYouTrackEntityID reports whether id has the shape of a YouTrack database id,
@@ -56,71 +45,6 @@ func isDigits(s string) bool {
 		}
 	}
 	return true
-}
-
-// resolveHubID returns the Hub id of a YouTrack user or group, read from its ringId.
-//
-// Hub's membership endpoints only know Hub ids: from YouTrack 2026.3, a YouTrack id
-// such as the one CreateGroup returns is answered with 404 or 405 on every endpoint
-// variant. An id that is not in YouTrack's format is taken to be a Hub id already and
-// returned unchanged, and so is one YouTrack does not know or reports without a ringId,
-// leaving the membership endpoints to decide.
-func (c *Client) resolveHubID(ctx context.Context, apiPath, id string) (string, error) {
-	if !isYouTrackEntityID(id) {
-		return id, nil
-	}
-
-	req, err := http.NewRequestWithContext(ctx, httpMethodGet, fmt.Sprintf(hubSpecificUserPath, c.HostURL, apiPath, url.PathEscape(id), ringIDFields), nil)
-	if err != nil {
-		return "", fmt.Errorf("failed to create resolve hub id request: %w", err)
-	}
-
-	body, err := c.doRequest(req)
-	if isRetryableMembershipEndpointError(err) {
-		return id, nil
-	}
-	if err != nil {
-		return "", fmt.Errorf("failed to resolve hub id of %q: %w", id, err)
-	}
-
-	var entity struct {
-		RingID string `json:"ringId"`
-	}
-	if err := json.Unmarshal(body, &entity); err != nil {
-		return "", fmt.Errorf("failed to unmarshal ringId of %q: %w", id, err)
-	}
-	if entity.RingID == "" {
-		return id, nil
-	}
-
-	return entity.RingID, nil
-}
-
-// resolveMembershipIDs returns the Hub ids of a group and a user for a membership call.
-func (c *Client) resolveMembershipIDs(ctx context.Context, groupID, userID string) (string, string, error) {
-	hubGroupID, err := c.resolveHubID(ctx, youtrackGroupsAPIPath, groupID)
-	if err != nil {
-		return "", "", err
-	}
-
-	hubUserID, err := c.resolveHubID(ctx, youtrackUsersAPIPath, userID)
-	if err != nil {
-		return "", "", err
-	}
-
-	return hubGroupID, hubUserID, nil
-}
-
-func (c *Client) sendMembershipRequest(ctx context.Context, method, endpoint string, body []byte) error {
-	reader := bytes.NewReader(body)
-
-	req, err := http.NewRequestWithContext(ctx, method, endpoint, reader)
-	if err != nil {
-		return err
-	}
-
-	_, err = c.doRequest(req)
-	return err
 }
 
 // CreateUser creates a user using Hub-style lifecycle semantics.
@@ -283,242 +207,65 @@ func (c *Client) DeleteUser(ctx context.Context, userID string) error {
 	})
 }
 
-// AddUserToGroup adds a user to a group using Hub usergroups endpoints.
+// AddUserToGroup adds a user to the own users of a group with YouTrack's documented
+// /api/groups/{id}/ownUsers endpoint.
 //
-// groupID and userID may be Hub ids or YouTrack ids; a YouTrack id is resolved to the
-// Hub id (its ringId) first, since the Hub endpoints do not accept it.
-//
-// When groupID is a YouTrack id, it also waits for YouTrack to report the user as a
-// member: YouTrack picks up a Hub membership change asynchronously, so a group read
-// issued right after the write would otherwise still show the previous members.
+// groupID may be a YouTrack id ("4-241") or a Hub id (ringId): YouTrack resolves both
+// in the path. userID may also be either; a Hub id is sent as ringId, since YouTrack
+// only accepts its own id format in "id". Adding a user who is already a member
+// succeeds. The change is visible to the next group read, without waiting.
 func (c *Client) AddUserToGroup(ctx context.Context, groupID, userID string) error {
-	hubGroupID, hubUserID, err := c.resolveMembershipIDs(ctx, groupID, userID)
-	if err != nil {
-		return fmt.Errorf("failed to add user to group: %w", err)
+	ref := groupMemberRef{ID: userID}
+	if !isYouTrackEntityID(userID) {
+		ref = groupMemberRef{RingID: userID}
 	}
 
-	if err := c.addHubMembership(ctx, hubGroupID, hubUserID); err != nil {
-		return err
-	}
-
-	return c.awaitYouTrackMembership(ctx, groupID, userID, hubUserID, true)
-}
-
-// addHubMembership adds a user to a group, both given by their Hub id, trying each
-// known endpoint variant in turn.
-func (c *Client) addHubMembership(ctx context.Context, groupID, userID string) error {
-	userPayload := Holder{Id: userID}
-	userRB, err := json.Marshal(userPayload)
+	rb, err := json.Marshal(ref)
 	if err != nil {
 		return fmt.Errorf("failed to marshal add user to group payload: %w", err)
 	}
 
-	groupPayload := Holder{Id: groupID}
-	groupRB, err := json.Marshal(groupPayload)
+	endpoint := fmt.Sprintf(groupOwnUsersPathFormat, c.HostURL, youtrackGroupsAPIPath, url.PathEscape(groupID))
+	req, err := http.NewRequestWithContext(ctx, httpMethodPost, endpoint, bytes.NewReader(rb))
 	if err != nil {
-		return fmt.Errorf("failed to marshal add group to user payload: %w", err)
+		return fmt.Errorf("failed to create add user to group request: %w", err)
 	}
 
-	type membershipAttempt struct {
-		method   string
-		endpoint string
-		body     []byte
-	}
-
-	attempts := []membershipAttempt{
-		// Canonical Hub usergroup membership endpoints (preferred).
-		{
-			method:   httpMethodPost,
-			endpoint: fmt.Sprintf(hubGroupUsersNoFields, c.HostURL, hubUserGroupsAPIPath, url.PathEscape(groupID)),
-			body:     userRB,
-		},
-		{
-			method:   httpMethodPost,
-			endpoint: fmt.Sprintf(hubGroupUsersNoFields, c.HostURL, hubRestUserGroupsAPIPath, url.PathEscape(groupID)),
-			body:     userRB,
-		},
-		{
-			method:   http.MethodPut,
-			endpoint: fmt.Sprintf(hubGroupUserPathFormat, c.HostURL, hubUserGroupsAPIPath, url.PathEscape(groupID), url.PathEscape(userID)),
-		},
-		{
-			method:   http.MethodPut,
-			endpoint: fmt.Sprintf(hubGroupUserPathFormat, c.HostURL, hubRestUserGroupsAPIPath, url.PathEscape(groupID), url.PathEscape(userID)),
-		},
-		// Compatibility variants with explicit fields query.
-		{
-			method:   httpMethodPost,
-			endpoint: fmt.Sprintf(hubGroupUsersPathFormat, c.HostURL, hubUserGroupsAPIPath, url.PathEscape(groupID), hubUserLifecycleFields),
-			body:     userRB,
-		},
-		{
-			method:   httpMethodPost,
-			endpoint: fmt.Sprintf(hubGroupUsersPathFormat, c.HostURL, hubRestUserGroupsAPIPath, url.PathEscape(groupID), hubUserLifecycleFields),
-			body:     userRB,
-		},
-		// Legacy/compatibility endpoints for older setups.
-		{
-			method:   httpMethodPost,
-			endpoint: fmt.Sprintf(hubGroupUsersPathFormat, c.HostURL, youtrackGroupsAPIPath, url.PathEscape(groupID), hubUserLifecycleFields),
-			body:     userRB,
-		},
-		{
-			method:   httpMethodPost,
-			endpoint: fmt.Sprintf(hubGroupUserPathFormat, c.HostURL, hubUserGroupsAPIPath, url.PathEscape(groupID), url.PathEscape(userID)),
-			body:     userRB,
-		},
-		{
-			method:   httpMethodPost,
-			endpoint: fmt.Sprintf(hubGroupUserPathFormat, c.HostURL, hubRestUserGroupsAPIPath, url.PathEscape(groupID), url.PathEscape(userID)),
-			body:     userRB,
-		},
-		{
-			method:   httpMethodPost,
-			endpoint: fmt.Sprintf(hubGroupUserPathFormat, c.HostURL, youtrackGroupsAPIPath, url.PathEscape(groupID), url.PathEscape(userID)),
-			body:     userRB,
-		},
-		{
-			method:   http.MethodPut,
-			endpoint: fmt.Sprintf(hubGroupUserPathFormat, c.HostURL, hubUserGroupsAPIPath, url.PathEscape(groupID), url.PathEscape(userID)),
-		},
-		{
-			method:   http.MethodPut,
-			endpoint: fmt.Sprintf(hubGroupUserPathFormat, c.HostURL, hubRestUserGroupsAPIPath, url.PathEscape(groupID), url.PathEscape(userID)),
-		},
-		{
-			method:   http.MethodPut,
-			endpoint: fmt.Sprintf(hubGroupUserPathFormat, c.HostURL, youtrackGroupsAPIPath, url.PathEscape(groupID), url.PathEscape(userID)),
-		},
-		{
-			method:   httpMethodPost,
-			endpoint: fmt.Sprintf(hubUserGroupPathFormat, c.HostURL, youtrackUsersAPIPath, url.PathEscape(userID), url.PathEscape(groupID)),
-			body:     groupRB,
-		},
-		{
-			method:   httpMethodPost,
-			endpoint: fmt.Sprintf(hubUserGroupPathFormat, c.HostURL, hubRestUsersAPIPath, url.PathEscape(userID), url.PathEscape(groupID)),
-			body:     groupRB,
-		},
-		{
-			method:   http.MethodPut,
-			endpoint: fmt.Sprintf(hubUserGroupPathFormat, c.HostURL, youtrackUsersAPIPath, url.PathEscape(userID), url.PathEscape(groupID)),
-		},
-		{
-			method:   http.MethodPut,
-			endpoint: fmt.Sprintf(hubUserGroupPathFormat, c.HostURL, hubRestUsersAPIPath, url.PathEscape(userID), url.PathEscape(groupID)),
-		},
-	}
-
-	var lastErr error
-	for _, attempt := range attempts {
-		err := c.sendMembershipRequest(ctx, attempt.method, attempt.endpoint, attempt.body)
-		if err == nil {
-			return nil
-		}
-		if isRetryableMembershipEndpointError(err) {
-			lastErr = err
-			continue
-		}
+	if _, err := c.doRequest(req); err != nil {
 		return fmt.Errorf("failed to add user to group: %w", err)
 	}
 
-	return fmt.Errorf("failed to add user to group: %w", lastErr)
+	return nil
 }
 
-// RemoveUserFromGroup removes a user from a group using Hub usergroups endpoints.
+// RemoveUserFromGroup removes a user from the own users of a group with YouTrack's
+// documented /api/groups/{id}/ownUsers/{userID} endpoint.
 //
-// groupID and userID may be Hub ids or YouTrack ids, and a YouTrack groupID is read
-// back until the user is gone, as for AddUserToGroup.
+// groupID and userID may be YouTrack ids or Hub ids. The endpoint only knows the
+// user by its YouTrack id, so a Hub user id is resolved first. Removal is idempotent:
+// a user who is not a member, or does not exist, is not an error.
 func (c *Client) RemoveUserFromGroup(ctx context.Context, groupID, userID string) error {
-	hubGroupID, hubUserID, err := c.resolveMembershipIDs(ctx, groupID, userID)
-	if err != nil {
-		return fmt.Errorf("failed to remove user from group: %w", err)
-	}
-
-	if err := c.removeHubMembership(ctx, hubGroupID, hubUserID); err != nil {
-		return err
-	}
-
-	return c.awaitYouTrackMembership(ctx, groupID, userID, hubUserID, false)
-}
-
-// removeHubMembership removes a user from a group, both given by their Hub id, trying
-// each known endpoint variant in turn.
-func (c *Client) removeHubMembership(ctx context.Context, groupID, userID string) error {
-	attempts := []string{
-		fmt.Sprintf(hubGroupUserPathFormat, c.HostURL, hubUserGroupsAPIPath, url.PathEscape(groupID), url.PathEscape(userID)),
-		fmt.Sprintf(hubGroupUserPathFormat, c.HostURL, youtrackGroupsAPIPath, url.PathEscape(groupID), url.PathEscape(userID)),
-		fmt.Sprintf(hubUserGroupPathFormat, c.HostURL, youtrackUsersAPIPath, url.PathEscape(userID), url.PathEscape(groupID)),
-		fmt.Sprintf(hubGroupUserPathFormat, c.HostURL, hubRestUserGroupsAPIPath, url.PathEscape(groupID), url.PathEscape(userID)),
-		fmt.Sprintf(hubUserGroupPathFormat, c.HostURL, hubRestUsersAPIPath, url.PathEscape(userID), url.PathEscape(groupID)),
-	}
-
-	for _, endpoint := range attempts {
-		err := c.sendMembershipRequest(ctx, httpMethodDelete, endpoint, nil)
-		if err == nil {
+	ytUserID := userID
+	if !isYouTrackEntityID(userID) {
+		user, err := c.GetUserByID(ctx, userID)
+		if IsNotFoundError(err) {
 			return nil
 		}
-		if isRetryableMembershipEndpointError(err) || IsNotFoundError(err) {
-			continue
+		if err != nil {
+			return fmt.Errorf("failed to remove user from group: failed to resolve user %q: %w", userID, err)
 		}
+		ytUserID = user.ID
+	}
+
+	endpoint := fmt.Sprintf(groupOwnUserPathFormat, c.HostURL, youtrackGroupsAPIPath, url.PathEscape(groupID), url.PathEscape(ytUserID))
+	req, err := http.NewRequestWithContext(ctx, httpMethodDelete, endpoint, nil)
+	if err != nil {
+		return fmt.Errorf("failed to create remove user from group request: %w", err)
+	}
+
+	if _, err := c.doRequest(req); err != nil && !IsNotFoundError(err) {
 		return fmt.Errorf("failed to remove user from group: %w", err)
 	}
 
-	// Remove is idempotent: if all known endpoint variants returned 404/405,
-	// the membership is effectively absent.
 	return nil
-}
-
-// awaitYouTrackMembership waits, when groupID is a YouTrack id, until YouTrack reports
-// whether the user is a member of the group as wantMember says. The user is matched by
-// the id the caller gave or by its Hub id, whichever kind the caller used.
-//
-// A failed read ends the wait without an error: the membership write was already
-// acknowledged by Hub, which is what the caller asked for.
-func (c *Client) awaitYouTrackMembership(ctx context.Context, groupID, userID, hubUserID string, wantMember bool) error {
-	if !isYouTrackEntityID(groupID) {
-		return nil
-	}
-
-	err := awaitAsyncProcessing(ctx, func(attemptCtx context.Context) bool {
-		isMember, readErr := c.isYouTrackGroupMember(attemptCtx, groupID, userID, hubUserID)
-		return readErr != nil || isMember == wantMember
-	})
-	if err != nil {
-		return fmt.Errorf("failed to wait for group membership to be applied: %w", err)
-	}
-
-	return nil
-}
-
-// isYouTrackGroupMember reports whether YouTrack lists the user among the group's own
-// users, matching it by YouTrack id or by Hub id.
-func (c *Client) isYouTrackGroupMember(ctx context.Context, groupID, userID, hubUserID string) (bool, error) {
-	req, err := http.NewRequestWithContext(ctx, httpMethodGet, fmt.Sprintf(specificYoutrackGroup, c.HostURL, youtrackGroupsAPIPath, url.PathEscape(groupID), groupOwnUsersFields), nil)
-	if err != nil {
-		return false, fmt.Errorf("failed to create get group members request: %w", err)
-	}
-
-	body, err := c.doRequest(req)
-	if err != nil {
-		return false, fmt.Errorf("failed to get group members: %w", err)
-	}
-
-	var group struct {
-		OwnUsers []struct {
-			ID     string `json:"id"`
-			RingID string `json:"ringId"`
-		} `json:"ownUsers"`
-	}
-	if err := json.Unmarshal(body, &group); err != nil {
-		return false, fmt.Errorf("failed to unmarshal group members: %w", err)
-	}
-
-	for _, u := range group.OwnUsers {
-		if u.ID == userID || u.RingID == hubUserID {
-			return true, nil
-		}
-	}
-
-	return false, nil
 }

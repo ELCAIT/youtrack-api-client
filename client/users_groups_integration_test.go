@@ -2,7 +2,6 @@ package youtrack
 
 import (
 	"context"
-	"errors"
 	"fmt"
 	"os"
 	"strings"
@@ -68,19 +67,6 @@ func containsUserID(group *NestedGroup, userID string) bool {
 	}
 
 	return false
-}
-
-func isNotFoundOrMethodNotAllowed(err error) bool {
-	if err == nil {
-		return false
-	}
-
-	var httpErr *HTTPError
-	if !errors.As(err, &httpErr) {
-		return false
-	}
-
-	return httpErr.StatusCode == 404 || httpErr.StatusCode == 405
 }
 
 func integrationUserPassword(stamp string) string {
@@ -181,9 +167,6 @@ func addUserAndAssertMembership(t *testing.T, ctx context.Context, client *Clien
 	t.Helper()
 
 	if err := client.AddUserToGroup(ctx, groupID, userRef); err != nil {
-		if isNotFoundOrMethodNotAllowed(err) {
-			t.Skipf("skipping Hub membership test on this instance: add endpoint unavailable/incompatible: %v", err)
-		}
 		t.Fatalf("failed to add user to group: %v", err)
 	}
 
@@ -200,9 +183,6 @@ func removeUserAndAssertMembershipGone(t *testing.T, ctx context.Context, client
 	t.Helper()
 
 	if err := client.RemoveUserFromGroup(ctx, groupID, userRef); err != nil {
-		if isNotFoundOrMethodNotAllowed(err) {
-			t.Skipf("skipping Hub membership test on this instance: remove endpoint unavailable/incompatible: %v", err)
-		}
 		t.Fatalf("failed to remove user from group: %v", err)
 	}
 
@@ -338,13 +318,15 @@ func TestIntegrationHubUserGroupMembershipLifecycle(t *testing.T) {
 
 	updateIntegrationGroup(t, ctx, client, createdGroup.ID)
 
-	membershipUserRef := createdUser.ID
+	// Membership calls take a user by its YouTrack id or by its Hub id (ringId).
+	userRefs := []string{createdUser.ID}
 	if createdUser.RingID != "" {
-		membershipUserRef = createdUser.RingID
+		userRefs = append(userRefs, createdUser.RingID)
 	}
-
-	addUserAndAssertMembership(t, ctx, client, createdGroup.ID, membershipUserRef, createdUser.ID)
-	removeUserAndAssertMembershipGone(t, ctx, client, createdGroup.ID, membershipUserRef, createdUser.ID)
+	for _, userRef := range userRefs {
+		addUserAndAssertMembership(t, ctx, client, createdGroup.ID, userRef, createdUser.ID)
+		removeUserAndAssertMembershipGone(t, ctx, client, createdGroup.ID, userRef, createdUser.ID)
+	}
 
 	deleteUserOrFail(t, ctx, client, createdUser.ID)
 	createdUser = nil

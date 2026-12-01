@@ -348,7 +348,7 @@ go test ./client -run TestIntegration -v
 The integration suite is split into:
 
 - YouTrack API suite (`TestIntegrationYouTrack...`): safe YouTrack resource lifecycle checks.
-- Hub-dependent suite (`TestIntegrationHub...`): user lifecycle and group membership checks that rely on Hub semantics.
+- Hub-dependent suite (`TestIntegrationHub...`): user lifecycle and group membership checks, with users given by YouTrack id and by Hub id (`ringId`).
 - Apps suite (`TestIntegrationYouTrackApp...`): activation/deactivation checks for the undocumented apps endpoints, behind their own switch.
 - Mailbox suite (`TestIntegrationYouTrackMail...`): mailbox and mail rule lifecycle checks for the undocumented mailbox integration endpoints, behind their own switch.
 

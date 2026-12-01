@@ -4,6 +4,7 @@ import (
 	"context"
 	"io"
 	"net/http"
+	"reflect"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -615,195 +616,140 @@ func TestDeleteUser(t *testing.T) {
 	}
 }
 
-// --- AddUserToGroup ---
+// --- AddUserToGroup / RemoveUserFromGroup ---
+
+const (
+	membershipYTGroupID  = "4-241"
+	membershipYTUserID   = "1-7"
+	membershipHubGroupID = "22c600f0-a829-45ee-941e-411236e364cf"
+	membershipHubUserID  = "3484732c-7dc8-41d3-a386-46b0e2c28729"
+)
+
+// membershipCall is one request a membership test server received.
+type membershipCall struct {
+	method string
+	path   string
+	body   string
+}
+
+// newMembershipTestClient records every request and answers it with the status
+// respond returns for it (200 with an empty JSON object when respond is nil or
+// returns 0). A GET of a user answers with that user's YouTrack id.
+func newMembershipTestClient(t *testing.T, respond func(r *http.Request) int) (*Client, *[]membershipCall) {
+	t.Helper()
+
+	calls := &[]membershipCall{}
+	client, server := newTestClient(t, func(w http.ResponseWriter, r *http.Request) {
+		body, _ := io.ReadAll(r.Body)
+		*calls = append(*calls, membershipCall{method: r.Method, path: r.URL.Path, body: string(body)})
+
+		if respond != nil {
+			if status := respond(r); status != 0 {
+				w.WriteHeader(status)
+				return
+			}
+		}
+		if r.Method == http.MethodGet {
+			encodeJSON(t, w, map[string]string{"id": membershipYTUserID, "ringId": membershipHubUserID})
+			return
+		}
+		encodeJSON(t, w, map[string]string{})
+	})
+	t.Cleanup(server.Close)
+
+	return client, calls
+}
 
 func TestAddUserToGroup(t *testing.T) {
 	t.Parallel()
 
-	client, server := newTestClient(t, func(w http.ResponseWriter, r *http.Request) {
-		if r.Method != http.MethodPost {
-			t.Fatalf(errUnexpectedMethod, r.Method)
-		}
-		if !strings.HasSuffix(r.URL.Path, "/api/usergroups/"+testGroupID+"/users") {
-			t.Fatalf("unexpected path: %s", r.URL.Path)
-		}
-
-		body, err := io.ReadAll(r.Body)
-		if err != nil {
-			t.Fatalf("failed to read request body: %v", err)
-		}
-		if !strings.Contains(string(body), testUserID) {
-			t.Fatalf("request body does not contain user id %q: %s", testUserID, string(body))
-		}
-
-		w.WriteHeader(http.StatusNoContent)
-	})
-	defer server.Close()
-
-	if err := client.AddUserToGroup(context.Background(), testGroupID, testUserID); err != nil {
-		t.Fatalf(fmtUnexpectedError, err)
-	}
-}
-
-func TestAddUserToGroupFallbackOnMethodNotAllowed(t *testing.T) {
-	t.Parallel()
-
-	var calls []string
-
-	client, server := newTestClient(t, func(w http.ResponseWriter, r *http.Request) {
-		calls = append(calls, r.Method+" "+r.URL.Path)
-
-		// Simulate staging behavior where /api/groups membership add is not allowed.
-		if strings.HasPrefix(r.URL.Path, "/api/groups/") {
-			w.WriteHeader(http.StatusMethodNotAllowed)
-			_, _ = w.Write([]byte("Code,405\nError,Method Not Allowed"))
-			return
-		}
-
-		// Accept hub user-group style endpoint as fallback success.
-		if r.Method == http.MethodPut && strings.HasSuffix(r.URL.Path, "/api/users/"+testUserID+"/groups/"+testGroupID) {
-			w.WriteHeader(http.StatusNoContent)
-			return
-		}
-
-		w.WriteHeader(http.StatusMethodNotAllowed)
-		_, _ = w.Write([]byte("Code,405\nError,Method Not Allowed"))
-	})
-	defer server.Close()
-
-	if err := client.AddUserToGroup(context.Background(), testGroupID, testUserID); err != nil {
-		t.Fatalf(fmtUnexpectedError, err)
-	}
-
-	if len(calls) < 2 {
-		t.Fatalf("expected multiple fallback calls, got %d", len(calls))
-	}
-}
-
-// TestMembershipResolvesYouTrackIDs checks that a YouTrack group or user id is
-// resolved to its Hub id (ringId) before the Hub membership endpoints are called,
-// since those answer a YouTrack id with 404/405 (YouTrack 2026.3).
-func TestMembershipResolvesYouTrackIDs(t *testing.T) {
-	t.Parallel()
-
-	const (
-		ytGroupID  = "4-241"
-		ytUserID   = "1-7"
-		hubGroupID = "22c600f0-a829-45ee-941e-411236e364cf"
-		hubUserID  = "3484732c-7dc8-41d3-a386-46b0e2c28729"
-	)
-
 	tests := []struct {
-		name         string
-		groupID      string
-		userID       string
-		resolveFails int
-		remove       bool
-		wantErr      bool
-		wantPath     string
+		name     string
+		groupID  string
+		userID   string
+		status   int
+		wantPath string
+		wantBody string
+		wantErr  bool
 	}{
-		{name: "add resolves youtrack ids", groupID: ytGroupID, userID: ytUserID, wantPath: "/api/usergroups/" + hubGroupID + "/users"},
-		{name: "add keeps hub ids", groupID: hubGroupID, userID: hubUserID, wantPath: "/api/usergroups/" + hubGroupID + "/users"},
-		{name: "remove resolves youtrack ids", groupID: ytGroupID, userID: ytUserID, remove: true, wantPath: "/api/usergroups/" + hubGroupID + "/users/" + hubUserID},
-		{name: "lookup error is returned", groupID: ytGroupID, userID: ytUserID, resolveFails: http.StatusInternalServerError, wantErr: true},
+		{
+			name: "youtrack ids", groupID: membershipYTGroupID, userID: membershipYTUserID,
+			wantPath: "/api/groups/" + membershipYTGroupID + "/ownUsers", wantBody: `{"id":"` + membershipYTUserID + `"}`,
+		},
+		{
+			name: "hub user id is sent as ringId", groupID: membershipYTGroupID, userID: membershipHubUserID,
+			wantPath: "/api/groups/" + membershipYTGroupID + "/ownUsers", wantBody: `{"ringId":"` + membershipHubUserID + `"}`,
+		},
+		{
+			name: "hub group id is used in the path", groupID: membershipHubGroupID, userID: membershipYTUserID,
+			wantPath: "/api/groups/" + membershipHubGroupID + "/ownUsers", wantBody: `{"id":"` + membershipYTUserID + `"}`,
+		},
+		{
+			name: "unknown group is an error", groupID: membershipYTGroupID, userID: membershipYTUserID, status: http.StatusNotFound,
+			wantPath: "/api/groups/" + membershipYTGroupID + "/ownUsers", wantBody: `{"id":"` + membershipYTUserID + `"}`, wantErr: true,
+		},
 	}
 
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
 
-			var membershipPath string
-			client, server := newTestClient(t, func(w http.ResponseWriter, r *http.Request) {
-				if r.Method == http.MethodGet {
-					if tc.resolveFails != 0 {
-						w.WriteHeader(tc.resolveFails)
-						return
-					}
-					switch r.URL.Path {
-					case "/api/groups/" + ytGroupID:
-						// Serves both the ringId lookup and the membership read-back.
-						group := map[string]any{"id": ytGroupID, "ringId": hubGroupID, "ownUsers": []map[string]string{}}
-						if !tc.remove {
-							group["ownUsers"] = []map[string]string{{"id": ytUserID, "ringId": hubUserID}}
-						}
-						encodeJSON(t, w, group)
-					case "/api/users/" + ytUserID:
-						encodeJSON(t, w, map[string]string{"id": ytUserID, "ringId": hubUserID})
-					default:
-						t.Errorf("unexpected lookup: %s", r.URL.Path)
-						w.WriteHeader(http.StatusNotFound)
-					}
-					return
-				}
+			client, calls := newMembershipTestClient(t, func(*http.Request) int { return tc.status })
 
-				membershipPath = r.URL.Path
-				if r.Method == http.MethodPost {
-					body, _ := io.ReadAll(r.Body)
-					if !strings.Contains(string(body), hubUserID) {
-						t.Errorf("request body does not contain hub user id: %s", body)
-					}
-				}
-				w.WriteHeader(http.StatusNoContent)
-			})
-			defer server.Close()
-
-			var err error
-			if tc.remove {
-				err = client.RemoveUserFromGroup(context.Background(), tc.groupID, tc.userID)
-			} else {
-				err = client.AddUserToGroup(context.Background(), tc.groupID, tc.userID)
+			err := client.AddUserToGroup(context.Background(), tc.groupID, tc.userID)
+			if tc.wantErr != (err != nil) {
+				t.Fatalf("AddUserToGroup error = %v, want error: %v", err, tc.wantErr)
 			}
 
-			if tc.wantErr {
-				if err == nil {
-					t.Fatal(errExpectedError)
-				}
-				return
-			}
-			if err != nil {
-				t.Fatalf(fmtUnexpectedError, err)
-			}
-			if membershipPath != tc.wantPath {
-				t.Fatalf("membership call went to %q, want %q", membershipPath, tc.wantPath)
+			want := []membershipCall{{method: http.MethodPost, path: tc.wantPath, body: tc.wantBody}}
+			if !reflect.DeepEqual(*calls, want) {
+				t.Fatalf("requests = %+v, want %+v", *calls, want)
 			}
 		})
 	}
 }
 
-// --- RemoveUserFromGroup ---
-
 func TestRemoveUserFromGroup(t *testing.T) {
 	t.Parallel()
 
-	t.Run("success", func(t *testing.T) {
-		t.Parallel()
+	deletePath := "/api/groups/" + membershipYTGroupID + "/ownUsers/" + membershipYTUserID
+	lookup := membershipCall{method: http.MethodGet, path: "/api/users/" + membershipHubUserID}
+	remove := membershipCall{method: http.MethodDelete, path: deletePath}
 
-		client, server := newTestClient(t, func(w http.ResponseWriter, r *http.Request) {
-			if r.Method != http.MethodDelete {
-				t.Fatalf(errUnexpectedMethod, r.Method)
+	tests := []struct {
+		name         string
+		userID       string
+		lookupStatus int
+		deleteStatus int
+		want         []membershipCall
+		wantErr      bool
+	}{
+		{name: "youtrack user id", userID: membershipYTUserID, want: []membershipCall{remove}},
+		{name: "hub user id is resolved first", userID: membershipHubUserID, want: []membershipCall{lookup, remove}},
+		{name: "not a member is ignored", userID: membershipYTUserID, deleteStatus: http.StatusNotFound, want: []membershipCall{remove}},
+		{name: "unknown hub user is ignored", userID: membershipHubUserID, lookupStatus: http.StatusNotFound, want: []membershipCall{lookup}},
+		{name: "lookup error is returned", userID: membershipHubUserID, lookupStatus: http.StatusInternalServerError, want: []membershipCall{lookup}, wantErr: true},
+		{name: "delete error is returned", userID: membershipYTUserID, deleteStatus: http.StatusForbidden, want: []membershipCall{remove}, wantErr: true},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			client, calls := newMembershipTestClient(t, func(r *http.Request) int {
+				if r.Method == http.MethodGet {
+					return tc.lookupStatus
+				}
+				return tc.deleteStatus
+			})
+
+			err := client.RemoveUserFromGroup(context.Background(), membershipYTGroupID, tc.userID)
+			if tc.wantErr != (err != nil) {
+				t.Fatalf("RemoveUserFromGroup error = %v, want error: %v", err, tc.wantErr)
 			}
-			if !strings.HasSuffix(r.URL.Path, "/api/usergroups/"+testGroupID+"/users/"+testUserID) {
-				t.Fatalf("unexpected path: %s", r.URL.Path)
+			if !reflect.DeepEqual(*calls, tc.want) {
+				t.Fatalf("requests = %+v, want %+v", *calls, tc.want)
 			}
-			w.WriteHeader(http.StatusNoContent)
 		})
-		defer server.Close()
-
-		if err := client.RemoveUserFromGroup(context.Background(), testGroupID, testUserID); err != nil {
-			t.Fatalf(fmtUnexpectedError, err)
-		}
-	})
-
-	t.Run("404 is ignored", func(t *testing.T) {
-		t.Parallel()
-
-		client, server := newTestClient(t, func(w http.ResponseWriter, r *http.Request) {
-			w.WriteHeader(http.StatusNotFound)
-		})
-		defer server.Close()
-
-		if err := client.RemoveUserFromGroup(context.Background(), testGroupID, testUserID); err != nil {
-			t.Fatalf(fmtUnexpectedError, err)
-		}
-	})
+	}
 }

@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/url"
@@ -236,6 +237,17 @@ func (c *Client) GetAllUsersGroup(ctx context.Context) (*NestedGroup, error) {
 	}
 
 	return nil, notFoundf("all-users group")
+}
+
+// isRetryableMembershipEndpointError reports whether a Hub or YouTrack group endpoint
+// answered 404 or 405, meaning the next endpoint variant should be tried.
+func isRetryableMembershipEndpointError(err error) bool {
+	var httpErr *HTTPError
+	if !errors.As(err, &httpErr) {
+		return false
+	}
+
+	return httpErr.StatusCode == http.StatusNotFound || httpErr.StatusCode == http.StatusMethodNotAllowed
 }
 
 // DeleteGroup deletes a YouTrack group by ID. The successorID is the ID of
