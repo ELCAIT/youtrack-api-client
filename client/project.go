@@ -14,7 +14,7 @@ import (
 
 const (
 	projectsAPIPath    = "api/admin/projects"
-	projectFields      = "id,name,shortName,description,leader(id,login,name),archived,template,fromEmail,replyToEmail,$type"
+	projectFields      = "id,name,shortName,description,leader(id,login,name),archived,template,fromEmail,replyToEmail,plugins(helpDeskSettings(enabled)),$type"
 	projectFieldsParam = "fields=" + projectFields
 
 	projectCustomFieldsSubPath = "customFields"
@@ -26,9 +26,29 @@ const (
 	projectTimeTrackingFields  = "fields=id,enabled,estimate(id,field(id,name)),timeSpent(id,field(id,name)),$type"
 	projectTimeTrackingFmt     = "%s/%s/%s/%s?%s"
 
+	projectTemplateQueryParam = "template"
+
 	errMarshalProject             = "failed to marshal project: %w"
 	errMarshalProjectCustomField  = "failed to marshal project custom field: %w"
 	errMarshalProjectTimeTracking = "failed to marshal project time tracking settings: %w"
+)
+
+// Project templates a project can be created from with CreateProjectFromTemplate.
+// A template only sets the project up when it is created: it cannot be applied
+// to an existing project, and only a helpdesk project can be told apart
+// afterwards (Project.IsHelpdesk).
+const (
+	// ProjectTemplateDefault is the template CreateProject uses.
+	ProjectTemplateDefault = "default"
+	// ProjectTemplateScrum sets the project up for Scrum, with sprints.
+	ProjectTemplateScrum = "scrum"
+	// ProjectTemplateKanban sets the project up for Kanban, with stages.
+	ProjectTemplateKanban = "kanban"
+	// ProjectTemplateHelpdesk creates a helpdesk project, with reporters,
+	// channels and customer groups. Helpdesk cannot be enabled on a project
+	// created otherwise. The template attaches Priority, Type and State with
+	// bundles of their own, and the Assignee field.
+	ProjectTemplateHelpdesk = "helpdesk"
 )
 
 // UserRef represents a minimal reference to a YouTrack user.
@@ -50,7 +70,25 @@ type Project struct {
 	Template     bool     `json:"template,omitempty"`
 	FromEmail    string   `json:"fromEmail,omitempty"`
 	ReplyToEmail string   `json:"replyToEmail,omitempty"`
-	Type         string   `json:"$type,omitempty"`
+	// Plugins carries the project's helpdesk setting. It is read-only: helpdesk
+	// is chosen when the project is created (ProjectTemplateHelpdesk).
+	Plugins *ProjectPlugins `json:"plugins,omitempty"`
+	Type    string          `json:"$type,omitempty"`
+}
+
+// ProjectPlugins holds the per-project settings of optional YouTrack features.
+type ProjectPlugins struct {
+	HelpDeskSettings *ProjectHelpDeskSettings `json:"helpDeskSettings,omitempty"`
+}
+
+// ProjectHelpDeskSettings tells whether a project is a helpdesk project.
+type ProjectHelpDeskSettings struct {
+	Enabled bool `json:"enabled"`
+}
+
+// IsHelpdesk reports whether the project is a helpdesk project.
+func (p *Project) IsHelpdesk() bool {
+	return p != nil && p.Plugins != nil && p.Plugins.HelpDeskSettings != nil && p.Plugins.HelpDeskSettings.Enabled
 }
 
 // ProjectCreatePayload is the request body for creating a project.
@@ -132,14 +170,25 @@ type ProjectTimeTrackingUpdatePayload struct {
 	TimeSpent *ProjectCustomFieldTimeRef `json:"timeSpent,omitempty"`
 }
 
-// CreateProject creates a new project in YouTrack.
+// CreateProject creates a new project in YouTrack, from the default template.
 func (c *Client) CreateProject(ctx context.Context, payload ProjectCreatePayload) (*Project, error) {
+	return c.CreateProjectFromTemplate(ctx, "", payload)
+}
+
+// CreateProjectFromTemplate creates a new project from one of the
+// ProjectTemplate* templates; an empty template is the default one. YouTrack
+// answers an unknown template with 404.
+func (c *Client) CreateProjectFromTemplate(ctx context.Context, template string, payload ProjectCreatePayload) (*Project, error) {
 	rb, err := json.Marshal(payload)
 	if err != nil {
 		return nil, fmt.Errorf(errMarshalProject, err)
 	}
 
-	endpoint := fmt.Sprintf(pathWithFieldsFormat, c.HostURL, projectsAPIPath, projectFieldsParam)
+	query := fieldsQuery(projectFields)
+	if template != "" {
+		query.Set(projectTemplateQueryParam, template)
+	}
+	endpoint := c.buildURL(projectsAPIPath, nil, query)
 	req, err := http.NewRequestWithContext(ctx, httpMethodPost, endpoint, bytes.NewReader(rb))
 	if err != nil {
 		return nil, fmt.Errorf("failed to create project request: %w", err)
@@ -303,8 +352,68 @@ func (c *Client) GetProjectCustomField(ctx context.Context, projectID, fieldID s
 	return &field, nil
 }
 
-// AddProjectCustomField attaches a custom field to a project.
+// projectCustomFieldDefaultsReset is the body that clears the default values
+// of a project custom field. Unlike ProjectCustomFieldUpsertPayload, it sends
+// an empty defaultValues list instead of leaving the field out.
+type projectCustomFieldDefaultsReset struct {
+	DefaultValues []ProjectCustomFieldValueRef `json:"defaultValues"`
+	Type          string                       `json:"$type,omitempty"`
+}
+
+// clearDefaultsBeforeBundleSwitch clears the default values of current when
+// payload moves it to another bundle. YouTrack otherwise copies the old default
+// value into the new bundle (checked on 2026.2 and 2026.3, even when the same
+// request sets other default values), so a bundle managed elsewhere — a helpdesk
+// project's Priority moved off the "Normal" default of its template bundle, for
+// instance — would gain a value nobody asked for. current is nil when the field
+// is not attached yet.
+func (c *Client) clearDefaultsBeforeBundleSwitch(ctx context.Context, projectID string, current *ProjectCustomField, payload ProjectCustomFieldUpsertPayload) error {
+	if current == nil || payload.Bundle == nil || current.Bundle == nil ||
+		current.Bundle.ID == payload.Bundle.ID || len(current.DefaultValues) == 0 {
+		return nil
+	}
+
+	reset := projectCustomFieldDefaultsReset{DefaultValues: []ProjectCustomFieldValueRef{}, Type: current.Type}
+	endpoint := c.buildURL(projectsAPIPath, []string{projectID, projectCustomFieldsSubPath, current.ID}, fieldsQuery("id"))
+	if _, err := sendJSON(ctx, c, httpMethodPost, endpoint, reset, "clear project custom field default values"); err != nil {
+		return err
+	}
+
+	return nil
+}
+
+// attachedProjectCustomField returns the attachment of the global custom field
+// fieldID to the project, or nil when it is not attached.
+func (c *Client) attachedProjectCustomField(ctx context.Context, projectID, fieldID string) (*ProjectCustomField, error) {
+	fields, err := c.GetProjectCustomFields(ctx, projectID)
+	if err != nil {
+		return nil, err
+	}
+
+	for i := range fields {
+		if fields[i].Field != nil && fields[i].Field.ID == fieldID {
+			return &fields[i], nil
+		}
+	}
+
+	return nil, nil
+}
+
+// AddProjectCustomField attaches a custom field to a project. A field that is
+// already attached, as by a project template, is updated in place: YouTrack
+// keeps the attachment and its ID. When that moves the field to another
+// bundle, its default values are cleared first (see UpdateProjectCustomField).
 func (c *Client) AddProjectCustomField(ctx context.Context, projectID string, payload ProjectCustomFieldUpsertPayload) (*ProjectCustomField, error) {
+	if payload.Bundle != nil && payload.Field != nil {
+		current, err := c.attachedProjectCustomField(ctx, projectID, payload.Field.ID)
+		if err != nil {
+			return nil, fmt.Errorf("failed to add project custom field: %w", err)
+		}
+		if err := c.clearDefaultsBeforeBundleSwitch(ctx, projectID, current, payload); err != nil {
+			return nil, fmt.Errorf("failed to add project custom field: %w", err)
+		}
+	}
+
 	rb, err := json.Marshal(payload)
 	if err != nil {
 		return nil, fmt.Errorf(errMarshalProjectCustomField, err)
@@ -330,7 +439,22 @@ func (c *Client) AddProjectCustomField(ctx context.Context, projectID string, pa
 }
 
 // UpdateProjectCustomField updates a custom field attachment in a project.
+//
+// When payload moves the field to another bundle, the field's default values
+// are cleared before the switch: YouTrack would otherwise copy the old default
+// value into the new bundle. The defaults in payload, if any, then apply. Values
+// that issues of the project already use are still carried over by YouTrack.
 func (c *Client) UpdateProjectCustomField(ctx context.Context, projectID, fieldID string, payload ProjectCustomFieldUpsertPayload) (*ProjectCustomField, error) {
+	if payload.Bundle != nil {
+		current, err := c.GetProjectCustomField(ctx, projectID, fieldID)
+		if err != nil {
+			return nil, fmt.Errorf("failed to update project custom field: %w", err)
+		}
+		if err := c.clearDefaultsBeforeBundleSwitch(ctx, projectID, current, payload); err != nil {
+			return nil, fmt.Errorf("failed to update project custom field: %w", err)
+		}
+	}
+
 	rb, err := json.Marshal(payload)
 	if err != nil {
 		return nil, fmt.Errorf(errMarshalProjectCustomField, err)

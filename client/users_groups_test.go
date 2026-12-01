@@ -4,6 +4,7 @@ import (
 	"context"
 	"io"
 	"net/http"
+	"reflect"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -192,10 +193,21 @@ func TestGetAllUsersGroup(t *testing.T) {
 
 // --- DeleteGroup ---
 
-func newDeleteGroupHandler(t *testing.T, statusCode int, deleteCalled *bool) http.HandlerFunc {
+// newDeleteGroupHandler answers the DELETE with statusCode, then a read of the
+// group with 200 readsBeforeGone times and 404 after that, counting the reads.
+func newDeleteGroupHandler(t *testing.T, statusCode int, deleteCalled *bool, readsBeforeGone int, reads *int) http.HandlerFunc {
 	t.Helper()
 
 	return func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodGet {
+			*reads++
+			if *reads <= readsBeforeGone {
+				encodeJSON(t, w, map[string]string{"id": testGroupID})
+				return
+			}
+			w.WriteHeader(http.StatusNotFound)
+			return
+		}
 		if r.Method != http.MethodDelete {
 			t.Errorf(errUnexpectedMethod, r.Method)
 		}
@@ -211,16 +223,27 @@ func TestDeleteGroup(t *testing.T) {
 	t.Parallel()
 
 	tests := []struct {
-		name           string
-		statusCode     int
-		wantDeleteCall bool
-		wantErr        bool
+		name            string
+		statusCode      int
+		readsBeforeGone int
+		wantDeleteCall  bool
+		wantReads       int
+		wantErr         bool
 	}{
 		{
 			name:           "success sends DELETE with successor param",
 			statusCode:     http.StatusOK,
 			wantDeleteCall: true,
+			wantReads:      1,
 			wantErr:        false,
+		},
+		{
+			// YouTrack applies the delete after acknowledging it.
+			name:            "waits until the group reads as gone",
+			statusCode:      http.StatusOK,
+			readsBeforeGone: 2,
+			wantDeleteCall:  true,
+			wantReads:       3,
 		},
 		{
 			name:           "404 returns error when no endpoint variant accepts delete",
@@ -235,8 +258,9 @@ func TestDeleteGroup(t *testing.T) {
 			t.Parallel()
 
 			deleteCalled := false
+			reads := 0
 
-			client, server := newTestClient(t, newDeleteGroupHandler(t, tc.statusCode, &deleteCalled))
+			client, server := newTestClient(t, newDeleteGroupHandler(t, tc.statusCode, &deleteCalled, tc.readsBeforeGone, &reads))
 			defer server.Close()
 
 			err := client.DeleteGroup(context.Background(), testGroupID, testAllUsersGroupID)
@@ -248,6 +272,9 @@ func TestDeleteGroup(t *testing.T) {
 			}
 			if tc.wantDeleteCall && !deleteCalled {
 				t.Fatal("expected DELETE request to be called")
+			}
+			if reads != tc.wantReads {
+				t.Fatalf("group reads = %d, want %d", reads, tc.wantReads)
 			}
 		})
 	}
@@ -615,105 +642,200 @@ func TestDeleteUser(t *testing.T) {
 	}
 }
 
-// --- AddUserToGroup ---
+// --- AddUserToGroup / RemoveUserFromGroup ---
+
+const (
+	membershipYTGroupID  = "4-241"
+	membershipYTUserID   = "1-7"
+	membershipHubGroupID = "22c600f0-a829-45ee-941e-411236e364cf"
+	membershipHubUserID  = "3484732c-7dc8-41d3-a386-46b0e2c28729"
+)
+
+// membershipCall is one request a membership test server received.
+type membershipCall struct {
+	method string
+	path   string
+	body   string
+}
+
+// newMembershipTestClient records every request and answers it with the status
+// respond returns for it (200 with an empty JSON object when respond is nil or
+// returns 0). A GET of a user answers with that user's YouTrack id.
+func newMembershipTestClient(t *testing.T, respond func(r *http.Request) int) (*Client, *[]membershipCall) {
+	t.Helper()
+
+	calls := &[]membershipCall{}
+	client, server := newTestClient(t, func(w http.ResponseWriter, r *http.Request) {
+		body, _ := io.ReadAll(r.Body)
+		*calls = append(*calls, membershipCall{method: r.Method, path: r.URL.Path, body: string(body)})
+
+		if respond != nil {
+			if status := respond(r); status != 0 {
+				w.WriteHeader(status)
+				return
+			}
+		}
+		if r.Method == http.MethodGet {
+			encodeJSON(t, w, map[string]string{"id": membershipYTUserID, "ringId": membershipHubUserID})
+			return
+		}
+		encodeJSON(t, w, map[string]string{})
+	})
+	t.Cleanup(server.Close)
+
+	return client, calls
+}
 
 func TestAddUserToGroup(t *testing.T) {
 	t.Parallel()
 
-	client, server := newTestClient(t, func(w http.ResponseWriter, r *http.Request) {
-		if r.Method != http.MethodPost {
-			t.Fatalf(errUnexpectedMethod, r.Method)
-		}
-		if !strings.HasSuffix(r.URL.Path, "/api/usergroups/"+testGroupID+"/users") {
-			t.Fatalf("unexpected path: %s", r.URL.Path)
-		}
+	tests := []struct {
+		name     string
+		groupID  string
+		userID   string
+		status   int
+		wantPath string
+		wantBody string
+		wantErr  bool
+	}{
+		{
+			name: "youtrack ids", groupID: membershipYTGroupID, userID: membershipYTUserID,
+			wantPath: "/api/groups/" + membershipYTGroupID + "/ownUsers", wantBody: `{"id":"` + membershipYTUserID + `"}`,
+		},
+		{
+			name: "hub user id is sent as ringId", groupID: membershipYTGroupID, userID: membershipHubUserID,
+			wantPath: "/api/groups/" + membershipYTGroupID + "/ownUsers", wantBody: `{"ringId":"` + membershipHubUserID + `"}`,
+		},
+		{
+			name: "hub group id is used in the path", groupID: membershipHubGroupID, userID: membershipYTUserID,
+			wantPath: "/api/groups/" + membershipHubGroupID + "/ownUsers", wantBody: `{"id":"` + membershipYTUserID + `"}`,
+		},
+		{
+			name: "unknown group is an error", groupID: membershipYTGroupID, userID: membershipYTUserID, status: http.StatusNotFound,
+			wantPath: "/api/groups/" + membershipYTGroupID + "/ownUsers", wantBody: `{"id":"` + membershipYTUserID + `"}`, wantErr: true,
+		},
+	}
 
-		body, err := io.ReadAll(r.Body)
-		if err != nil {
-			t.Fatalf("failed to read request body: %v", err)
-		}
-		if !strings.Contains(string(body), testUserID) {
-			t.Fatalf("request body does not contain user id %q: %s", testUserID, string(body))
-		}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
 
-		w.WriteHeader(http.StatusNoContent)
-	})
-	defer server.Close()
+			client, calls := newMembershipTestClient(t, func(*http.Request) int { return tc.status })
 
-	if err := client.AddUserToGroup(context.Background(), testGroupID, testUserID); err != nil {
-		t.Fatalf(fmtUnexpectedError, err)
+			err := client.AddUserToGroup(context.Background(), tc.groupID, tc.userID)
+			if tc.wantErr != (err != nil) {
+				t.Fatalf("AddUserToGroup error = %v, want error: %v", err, tc.wantErr)
+			}
+
+			want := []membershipCall{{method: http.MethodPost, path: tc.wantPath, body: tc.wantBody}}
+			if !reflect.DeepEqual(*calls, want) {
+				t.Fatalf("requests = %+v, want %+v", *calls, want)
+			}
+		})
 	}
 }
-
-func TestAddUserToGroupFallbackOnMethodNotAllowed(t *testing.T) {
-	t.Parallel()
-
-	var calls []string
-
-	client, server := newTestClient(t, func(w http.ResponseWriter, r *http.Request) {
-		calls = append(calls, r.Method+" "+r.URL.Path)
-
-		// Simulate staging behavior where /api/groups membership add is not allowed.
-		if strings.HasPrefix(r.URL.Path, "/api/groups/") {
-			w.WriteHeader(http.StatusMethodNotAllowed)
-			_, _ = w.Write([]byte("Code,405\nError,Method Not Allowed"))
-			return
-		}
-
-		// Accept hub user-group style endpoint as fallback success.
-		if r.Method == http.MethodPut && strings.HasSuffix(r.URL.Path, "/api/users/"+testUserID+"/groups/"+testGroupID) {
-			w.WriteHeader(http.StatusNoContent)
-			return
-		}
-
-		w.WriteHeader(http.StatusMethodNotAllowed)
-		_, _ = w.Write([]byte("Code,405\nError,Method Not Allowed"))
-	})
-	defer server.Close()
-
-	if err := client.AddUserToGroup(context.Background(), testGroupID, testUserID); err != nil {
-		t.Fatalf(fmtUnexpectedError, err)
-	}
-
-	if len(calls) < 2 {
-		t.Fatalf("expected multiple fallback calls, got %d", len(calls))
-	}
-}
-
-// --- RemoveUserFromGroup ---
 
 func TestRemoveUserFromGroup(t *testing.T) {
 	t.Parallel()
 
-	t.Run("success", func(t *testing.T) {
-		t.Parallel()
+	deletePath := "/api/groups/" + membershipYTGroupID + "/ownUsers/" + membershipYTUserID
+	lookup := membershipCall{method: http.MethodGet, path: "/api/users/" + membershipHubUserID}
+	remove := membershipCall{method: http.MethodDelete, path: deletePath}
 
-		client, server := newTestClient(t, func(w http.ResponseWriter, r *http.Request) {
-			if r.Method != http.MethodDelete {
-				t.Fatalf(errUnexpectedMethod, r.Method)
+	tests := []struct {
+		name         string
+		userID       string
+		lookupStatus int
+		deleteStatus int
+		want         []membershipCall
+		wantErr      bool
+	}{
+		{name: "youtrack user id", userID: membershipYTUserID, want: []membershipCall{remove}},
+		{name: "hub user id is resolved first", userID: membershipHubUserID, want: []membershipCall{lookup, remove}},
+		{name: "not a member is ignored", userID: membershipYTUserID, deleteStatus: http.StatusNotFound, want: []membershipCall{remove}},
+		{name: "unknown hub user is ignored", userID: membershipHubUserID, lookupStatus: http.StatusNotFound, want: []membershipCall{lookup}},
+		{name: "lookup error is returned", userID: membershipHubUserID, lookupStatus: http.StatusInternalServerError, want: []membershipCall{lookup}, wantErr: true},
+		{name: "delete error is returned", userID: membershipYTUserID, deleteStatus: http.StatusForbidden, want: []membershipCall{remove}, wantErr: true},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			client, calls := newMembershipTestClient(t, func(r *http.Request) int {
+				if r.Method == http.MethodGet {
+					return tc.lookupStatus
+				}
+				return tc.deleteStatus
+			})
+
+			err := client.RemoveUserFromGroup(context.Background(), membershipYTGroupID, tc.userID)
+			if tc.wantErr != (err != nil) {
+				t.Fatalf("RemoveUserFromGroup error = %v, want error: %v", err, tc.wantErr)
 			}
-			if !strings.HasSuffix(r.URL.Path, "/api/usergroups/"+testGroupID+"/users/"+testUserID) {
-				t.Fatalf("unexpected path: %s", r.URL.Path)
+			if !reflect.DeepEqual(*calls, tc.want) {
+				t.Fatalf("requests = %+v, want %+v", *calls, tc.want)
 			}
-			w.WriteHeader(http.StatusNoContent)
 		})
-		defer server.Close()
+	}
+}
 
-		if err := client.RemoveUserFromGroup(context.Background(), testGroupID, testUserID); err != nil {
-			t.Fatalf(fmtUnexpectedError, err)
-		}
-	})
+// --- Customer groups ---
 
-	t.Run("404 is ignored", func(t *testing.T) {
-		t.Parallel()
+func TestCustomerGroupKind(t *testing.T) {
+	t.Parallel()
 
-		client, server := newTestClient(t, func(w http.ResponseWriter, r *http.Request) {
-			w.WriteHeader(http.StatusNotFound)
+	tests := []struct {
+		name         string
+		call         func(*Client) (*NestedGroup, error)
+		wantInBody   bool
+		wantResponse bool
+	}{
+		{
+			name: "create sends the kind",
+			call: func(c *Client) (*NestedGroup, error) {
+				return c.CreateGroup(context.Background(), NestedGroup{Name: "Customer", IsCustomerGroup: true})
+			},
+			wantInBody: true, wantResponse: true,
+		},
+		{
+			// YouTrack rejects isCustomerGroup in any update, even unchanged.
+			name: "update never sends the kind",
+			call: func(c *Client) (*NestedGroup, error) {
+				return c.UpdateGroup(context.Background(), testGroupID, NestedGroup{Description: "d", IsCustomerGroup: true})
+			},
+			wantInBody: false, wantResponse: true,
+		},
+		{
+			name:       "get reads the kind",
+			call:       func(c *Client) (*NestedGroup, error) { return c.GetGroupByID(context.Background(), testGroupID) },
+			wantInBody: false, wantResponse: true,
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			client, server := newTestClient(t, func(w http.ResponseWriter, r *http.Request) {
+				body, _ := io.ReadAll(r.Body)
+				if got := strings.Contains(string(body), "isCustomerGroup"); got != tc.wantInBody {
+					t.Errorf("isCustomerGroup in body = %v, want %v: %s", got, tc.wantInBody, body)
+				}
+				if !strings.Contains(r.URL.Query().Get("fields"), "isCustomerGroup") {
+					t.Errorf("fields do not request isCustomerGroup: %s", r.URL.RawQuery)
+				}
+				encodeJSON(t, w, map[string]any{"id": testGroupID, "isCustomerGroup": true})
+			})
+			defer server.Close()
+
+			group, err := tc.call(client)
+			if err != nil {
+				t.Fatalf(fmtUnexpectedError, err)
+			}
+			if group.IsCustomerGroup != tc.wantResponse {
+				t.Fatalf("IsCustomerGroup = %v, want %v", group.IsCustomerGroup, tc.wantResponse)
+			}
 		})
-		defer server.Close()
-
-		if err := client.RemoveUserFromGroup(context.Background(), testGroupID, testUserID); err != nil {
-			t.Fatalf(fmtUnexpectedError, err)
-		}
-	})
+	}
 }

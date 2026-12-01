@@ -4,17 +4,23 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/url"
 	"strconv"
+	"time"
 )
+
+// groupDeletePollTimeout bounds the wait for a group delete to be applied,
+// which took up to 5 seconds on YouTrack 2026.2 and 2026.3.
+const groupDeletePollTimeout = 15 * time.Second
 
 const (
 	youtrackUsersAPIPath  = "api/users"
 	youtrackGroupsAPIPath = "api/groups"
 	allUsersGroupFields   = "id,ringId,name,allUsersGroup"
-	nestedGroupFields     = "fields=id,name,description,ownUsers(id,login),subGroups(id,name),requireTwoFactorAuthentication,viewers(id,name,login,$type),updaters(id,name,login,$type),autoJoin,autoJoinDomain,ringId,icon,allUsersGroup,usersCount,users(id,login)"
+	nestedGroupFields     = "fields=id,name,description,ownUsers(id,login),subGroups(id,name),requireTwoFactorAuthentication,viewers(id,name,login,$type),updaters(id,name,login,$type),autoJoin,autoJoinDomain,ringId,icon,allUsersGroup,usersCount,users(id,login),isCustomerGroup"
 	allYoutrackUsers      = pathWithFieldsFormat
 	allYoutrackGroups     = pathWithFieldsFormat
 	specificYoutrackGroup = "%s/%s/%s?%s"
@@ -178,8 +184,10 @@ func (c *Client) GetGroupByID(ctx context.Context, groupID string) (*NestedGroup
 	return &group, nil
 }
 
-// UpdateGroup updates an existing YouTrack group by ID.
+// UpdateGroup updates an existing YouTrack group by ID. group.IsCustomerGroup
+// is not sent, since a group's kind is fixed at creation.
 func (c *Client) UpdateGroup(ctx context.Context, groupID string, group NestedGroup) (*NestedGroup, error) {
+	group.IsCustomerGroup = false
 	rb, err := json.Marshal(group)
 	if err != nil {
 		return nil, fmt.Errorf("failed to marshal update group payload: %w", err)
@@ -238,9 +246,25 @@ func (c *Client) GetAllUsersGroup(ctx context.Context) (*NestedGroup, error) {
 	return nil, notFoundf("all-users group")
 }
 
+// isRetryableMembershipEndpointError reports whether a Hub or YouTrack group endpoint
+// answered 404 or 405, meaning the next endpoint variant should be tried.
+func isRetryableMembershipEndpointError(err error) bool {
+	var httpErr *HTTPError
+	if !errors.As(err, &httpErr) {
+		return false
+	}
+
+	return httpErr.StatusCode == http.StatusNotFound || httpErr.StatusCode == http.StatusMethodNotAllowed
+}
+
 // DeleteGroup deletes a YouTrack group by ID. The successorID is the ID of
 // the group that will receive the users of the deleted group; the YouTrack API
-// requires this parameter.
+// requires this parameter for a standard group.
+//
+// YouTrack acknowledges the delete before applying it, and keeps the group's
+// name reserved until then (a create with the same name answers 409), so
+// DeleteGroup returns once the group reads as gone, waiting up to
+// groupDeletePollTimeout.
 func (c *Client) DeleteGroup(ctx context.Context, groupID, successorID string) error {
 	attempts := []string{
 		fmt.Sprintf("%s/%s/%s?successor=%s", c.HostURL, hubRestUserGroupsAPIPath, url.PathEscape(groupID), url.QueryEscape(successorID)),
@@ -257,7 +281,10 @@ func (c *Client) DeleteGroup(ctx context.Context, groupID, successorID string) e
 
 		_, err = c.doRequest(req)
 		if err == nil {
-			return nil
+			return awaitAsyncProcessingWithin(ctx, groupDeletePollTimeout, func(attemptCtx context.Context) bool {
+				_, getErr := c.GetGroupByID(attemptCtx, groupID)
+				return IsNotFoundError(getErr)
+			})
 		}
 
 		if isRetryableMembershipEndpointError(err) {

@@ -1,3 +1,35 @@
+## 1.17.0
+FEATURES:
+- Project templates: `CreateProjectFromTemplate` creates a project from `ProjectTemplateDefault`, `ProjectTemplateScrum`,
+  `ProjectTemplateKanban` or `ProjectTemplateHelpdesk` (the `template` query parameter of the project create endpoint;
+  YouTrack answers an unknown template with 404). A template only applies at creation: helpdesk cannot be enabled on
+  an existing project. `Project.Plugins` and `Project.IsHelpdesk()` tell a helpdesk project apart; every call that
+  returns a project now asks for it.
+- Helpdesk customer groups (YouTrack 2026.2+): `NestedGroup.IsCustomerGroup` creates a customer group with
+  `CreateGroup` and is read back by `GetGroupByID`/`UpdateGroup`; `UpdateGroup` never sends it, since YouTrack
+  rejects it in any update. `ListHelpdeskCustomerGroups`, `AddHelpdeskCustomerGroup` and
+  `RemoveHelpdeskCustomerGroup` manage a helpdesk project's customer group catalog, and
+  `ListHelpdeskAutoSharedGroups`, `EnableHelpdeskAutoShare` and `DisableHelpdeskAutoShare` its auto-share list.
+  The catalog and auto-share endpoints are undocumented (the ones YouTrack's UI uses); they were verified against
+  YouTrack 2026.2 and 2026.3. `TestIntegrationYouTrackHelpdeskCustomerGroupLifecycle` uses the helpdesk project
+  named by `YOUTRACK_TEST_HELPDESK_PROJECT`, or a throwaway one.
+
+BUG FIXES:
+- `AddProjectCustomField` and `UpdateProjectCustomField` clear the field's default values before moving it to another
+  bundle. YouTrack copies the old default value into the new bundle otherwise, even when the same request sets other
+  defaults, so taking over a field a project template attached — a helpdesk project's Priority, whose template
+  default is `Normal` — added `Normal` to a bundle managed elsewhere. `AddProjectCustomField` on a field that is
+  already attached updates that attachment in place, as YouTrack does.
+- `DeleteGroup` returns once the group reads as gone, waiting up to 15 seconds. YouTrack applies a group delete a few
+  seconds after acknowledging it and keeps the group's name reserved until then, so creating a group with the same
+  name right after the delete, as a Terraform replacement does, failed with `409 NestedUserGroup is not unique`.
+- `AddUserToGroup` and `RemoveUserFromGroup` now use YouTrack's documented `/api/groups/{id}/ownUsers` endpoint
+  instead of trying Hub's membership endpoints in turn. The Hub endpoints answer a YouTrack id (such as the one
+  `CreateGroup` returns) with 404 or 405, so adding a member failed with `405 Method Not Allowed` on YouTrack 2026.2
+  and 2026.3; the integration test skipped on that error instead of failing. Both calls take YouTrack ids or Hub ids
+  (`ringId`) for the group and the user, the change is visible to the next group read, adding an existing member
+  succeeds, and removing a user who is not a member is not an error.
+
 ## 1.16.0
 FEATURES:
 - Add the color of an enum and of a state bundle value: `EnumBundleElement.Color`, `EnumBundleValueUpdate.Color`,

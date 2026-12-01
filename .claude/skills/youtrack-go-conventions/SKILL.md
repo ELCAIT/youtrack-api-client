@@ -107,15 +107,15 @@ page makes a controller converge toward deleting everything it could not see.
   is genuinely never intentionally cleared.
 - **Hub vs. YouTrack endpoint duality.** User/group/permission management is
   implemented by Hub but often proxied under `api/...` by YouTrack, and the
-  proxy behavior differs across YouTrack versions. See
-  `hub_users_groups.go` (`AddUserToGroup`) and `users_groups.go`
-  (`DeleteGroup`) for the established pattern: build an ordered list of
-  `(method, endpoint[, body])` attempts from most-canonical to
-  legacy/compatibility, loop through them, treat 404/`IsNotFoundError` and 405
-  (`http.StatusMethodNotAllowed`) as "try the next one"
-  (`isRetryableMembershipEndpointError`), and only return an error if every
-  attempt failed. Follow this pattern for any new membership-style endpoint
-  instead of hardcoding a single URL.
+  proxy behavior differs across YouTrack versions. Use YouTrack's documented
+  `api/...` endpoint first (`AddUserToGroup`/`RemoveUserFromGroup` call
+  `api/groups/{id}/ownUsers`, which takes YouTrack ids and Hub ids). Only
+  where a live instance shows it is missing, use the fallback pattern of
+  `users_groups.go` (`DeleteGroup`): an ordered list of endpoint attempts,
+  treating 404/405 as "try the next one" (`isRetryableMembershipEndpointError`)
+  and returning an error only if every attempt failed. A fallback list hides
+  failures: the old 15-variant membership chain answered 405 on every
+  version for the ids callers passed, and nobody noticed.
 - **Successor-on-delete.** Deleting a user or group requires a `successor`
   query parameter (the replacement entity that inherits members/ownership).
   Resolve a sane default successor (e.g. the `guest` user via
@@ -181,16 +181,15 @@ one, since there's no lint failure to fall back on).
   where appropriate" — if you're about to write the same request-build/
   marshal/unmarshal sequence a second time (e.g. a second lookup-by-field
   method, a second membership-attempt loop), factor out a helper first. See
-  `withPagination` (`users_groups.go`), `sendMembershipRequest` and
-  `isRetryableMembershipEndpointError` (`hub_users_groups.go`) for the shape
+  `withPagination` (`users_groups.go`), `sendJSON`/`sendAndDecode`
+  (`client.go`) and `helpdeskGroupsURL` (`helpdesk.go`) for the shape
   of helper this repo already extracts — small, package-private, named after
   what they do.
 - **Cognitive complexity ≤ 15 per function.** Keep functions small; prefer
   early returns over nested conditionals, and prefer a data-driven loop
   (slice of attempts/cases) over a chain of `if`/`else if`. The
-  membership-fallback loops in `hub_users_groups.go` are already near this
-  ceiling — don't add more branching inside them; add another attempt entry
-  to the slice instead. There's no `gocognit` lint gate for this today (see
+  fallback loop in `DeleteGroup` is the shape to follow if one is ever needed —
+  add an attempt entry to the slice rather than more branching. There's no `gocognit` lint gate for this today (see
   above), so this is a manual review criterion, not something `golangci-lint
   run` will catch.
 - Max 7 parameters per function; bundle related fields into a payload struct
@@ -219,8 +218,8 @@ one, since there's no lint failure to fall back on).
   `t.Parallel()` at the top of the outer test function too.
 - Assert on request shape (method, path, query params, body contents) inside
   the `httptest` handler, and assert on the returned value/error after the
-  call — see `TestAddUserToGroupFallbackOnMethodNotAllowed` for how to assert
-  a specific fallback sequence occurred.
+  call — see `TestAddUserToGroup`/`TestRemoveUserFromGroup` for recording every
+  request and asserting the exact sequence that was sent.
 - Integration tests live in `*_integration_test.go`, are named
   `TestIntegrationYouTrack...` or `TestIntegrationHub...`, and must be gated
   so they no-op unless the relevant env var is set (`YOUTRACK_RUN_INTEGRATION_TESTS=1`,

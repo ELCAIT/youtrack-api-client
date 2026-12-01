@@ -29,4 +29,9 @@ type NestedGroup struct {
 	AllUsersGroup        bool          `json:"allUsersGroup,omitempty"`
 	UsersCount           int64         `json:"usersCount,omitempty"`
 	Users                []User        `json:"users,omitempty"`
+	// IsCustomerGroup marks a helpdesk customer group (YouTrack 2026.2+). It can
+	// only be set when the group is created: YouTrack rejects it in any update,
+	// even with an unchanged value, so UpdateGroup never sends it. A customer
+	// group cannot have subgroups and grants no roles.
+	IsCustomerGroup bool `json:"isCustomerGroup,omitempty"`
 }
