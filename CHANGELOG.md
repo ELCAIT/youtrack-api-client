@@ -1,4 +1,14 @@
-## 1.16.1
+## 1.17.0
+FEATURES:
+- Helpdesk customer groups (YouTrack 2026.2+): `NestedGroup.IsCustomerGroup` creates a customer group with
+  `CreateGroup` and is read back by `GetGroupByID`/`UpdateGroup`; `UpdateGroup` never sends it, since YouTrack
+  rejects it in any update. `ListHelpdeskCustomerGroups`, `AddHelpdeskCustomerGroup` and
+  `RemoveHelpdeskCustomerGroup` manage a helpdesk project's customer group catalog, and
+  `ListHelpdeskAutoSharedGroups`, `EnableHelpdeskAutoShare` and `DisableHelpdeskAutoShare` its auto-share list.
+  The catalog and auto-share endpoints are undocumented (the ones YouTrack's UI uses); they were verified against
+  YouTrack 2026.2 and 2026.3. The opt-in `TestIntegrationYouTrackHelpdeskCustomerGroupLifecycle` runs when
+  `YOUTRACK_TEST_HELPDESK_PROJECT` names a helpdesk project.
+
 BUG FIXES:
 - `AddUserToGroup` and `RemoveUserFromGroup` now use YouTrack's documented `/api/groups/{id}/ownUsers` endpoint
   instead of trying Hub's membership endpoints in turn. The Hub endpoints answer a YouTrack id (such as the one

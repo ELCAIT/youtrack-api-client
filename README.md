@@ -261,6 +261,50 @@ left as it is. Things to know:
 > against YouTrack 2026.2 (build 19766); run the opt-in suite below after an
 > upgrade.
 
+## Helpdesk customer groups (undocumented API)
+
+A customer group (YouTrack 2026.2+) controls which reporters of a helpdesk
+project see each other's tickets. It is a group created with
+`IsCustomerGroup`, added to the project's customer group catalog, and
+optionally auto-shared, so that a member's new tickets are shared with the
+whole group:
+
+```go
+group, err := client.CreateGroup(ctx, youtrack.NestedGroup{
+	Name:            "Customer – Client A",
+	AutoJoinDomain:  "@client-a.com",
+	IsCustomerGroup: true,
+})
+if err != nil {
+	log.Fatalf("create customer group: %v", err)
+}
+
+// projectID is the project's database ID or its short name.
+if err := client.AddHelpdeskCustomerGroup(ctx, projectID, group.ID); err != nil {
+	log.Fatalf("add to catalog: %v", err)
+}
+if err := client.EnableHelpdeskAutoShare(ctx, projectID, group.ID); err != nil {
+	log.Fatalf("enable auto-share: %v", err)
+}
+```
+
+Things to know:
+
+- A group's kind is fixed at creation: `UpdateGroup` never sends
+  `IsCustomerGroup`, because YouTrack rejects it in any update. A customer group
+  cannot have subgroups and grants no roles.
+- Only customer groups can be added to the catalog, and only groups in the
+  catalog can be auto-shared. `RemoveHelpdeskCustomerGroup` also turns
+  auto-share off. Adds and removes are idempotent.
+- A project that is not a helpdesk project answers writes with 403.
+
+> **Warning**
+> Apart from `isCustomerGroup`, the catalog and auto-share endpoints
+> (`api/admin/projects/{id}/plugins/helpDeskSettings/...`) are what YouTrack's
+> administration UI uses and are **not part of the officially documented REST
+> API**. They were verified against YouTrack 2026.2 (build 19862) and 2026.3
+> (build 21046); run the helpdesk integration test after an upgrade.
+
 ## App HTTP handler endpoints
 
 Installed apps can expose their own REST endpoints, which is how an app's
@@ -334,6 +378,7 @@ Set the following environment variables:
 - Optional: `YOUTRACK_TEST_APP_NAME` (app to exercise in the apps suite; defaults to the first app reported)
 - Optional: `YOUTRACK_TEST_PROJECT_LEADER` (leader for the throwaway project the apps suite creates; defaults to `admin`)
 - Optional: `YOUTRACK_RUN_APPS_ALL_PROJECTS_TEST=1` (enables the `EnableAppForAllProjects` check)
+- Optional: `YOUTRACK_TEST_HELPDESK_PROJECT` (short name or ID of an existing helpdesk project; enables the customer group lifecycle test, which adds a throwaway customer group to the project's catalog and removes it again)
 - Optional: `YOUTRACK_RUN_MAILBOX_INTEGRATION_TESTS=1` (enables the mailbox integration suite; it creates mailboxes pointing at a non-existent host plus a throwaway project, briefly changes the mailbox poll schedule and restores it)
 
 Run only integration tests:

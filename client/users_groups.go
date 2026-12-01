@@ -15,7 +15,7 @@ const (
 	youtrackUsersAPIPath  = "api/users"
 	youtrackGroupsAPIPath = "api/groups"
 	allUsersGroupFields   = "id,ringId,name,allUsersGroup"
-	nestedGroupFields     = "fields=id,name,description,ownUsers(id,login),subGroups(id,name),requireTwoFactorAuthentication,viewers(id,name,login,$type),updaters(id,name,login,$type),autoJoin,autoJoinDomain,ringId,icon,allUsersGroup,usersCount,users(id,login)"
+	nestedGroupFields     = "fields=id,name,description,ownUsers(id,login),subGroups(id,name),requireTwoFactorAuthentication,viewers(id,name,login,$type),updaters(id,name,login,$type),autoJoin,autoJoinDomain,ringId,icon,allUsersGroup,usersCount,users(id,login),isCustomerGroup"
 	allYoutrackUsers      = pathWithFieldsFormat
 	allYoutrackGroups     = pathWithFieldsFormat
 	specificYoutrackGroup = "%s/%s/%s?%s"
@@ -179,8 +179,10 @@ func (c *Client) GetGroupByID(ctx context.Context, groupID string) (*NestedGroup
 	return &group, nil
 }
 
-// UpdateGroup updates an existing YouTrack group by ID.
+// UpdateGroup updates an existing YouTrack group by ID. group.IsCustomerGroup
+// is not sent, since a group's kind is fixed at creation.
 func (c *Client) UpdateGroup(ctx context.Context, groupID string, group NestedGroup) (*NestedGroup, error) {
+	group.IsCustomerGroup = false
 	rb, err := json.Marshal(group)
 	if err != nil {
 		return nil, fmt.Errorf("failed to marshal update group payload: %w", err)

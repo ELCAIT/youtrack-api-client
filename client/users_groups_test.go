@@ -753,3 +753,63 @@ func TestRemoveUserFromGroup(t *testing.T) {
 		})
 	}
 }
+
+// --- Customer groups ---
+
+func TestCustomerGroupKind(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name         string
+		call         func(*Client) (*NestedGroup, error)
+		wantInBody   bool
+		wantResponse bool
+	}{
+		{
+			name: "create sends the kind",
+			call: func(c *Client) (*NestedGroup, error) {
+				return c.CreateGroup(context.Background(), NestedGroup{Name: "Customer", IsCustomerGroup: true})
+			},
+			wantInBody: true, wantResponse: true,
+		},
+		{
+			// YouTrack rejects isCustomerGroup in any update, even unchanged.
+			name: "update never sends the kind",
+			call: func(c *Client) (*NestedGroup, error) {
+				return c.UpdateGroup(context.Background(), testGroupID, NestedGroup{Description: "d", IsCustomerGroup: true})
+			},
+			wantInBody: false, wantResponse: true,
+		},
+		{
+			name:       "get reads the kind",
+			call:       func(c *Client) (*NestedGroup, error) { return c.GetGroupByID(context.Background(), testGroupID) },
+			wantInBody: false, wantResponse: true,
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			client, server := newTestClient(t, func(w http.ResponseWriter, r *http.Request) {
+				body, _ := io.ReadAll(r.Body)
+				if got := strings.Contains(string(body), "isCustomerGroup"); got != tc.wantInBody {
+					t.Errorf("isCustomerGroup in body = %v, want %v: %s", got, tc.wantInBody, body)
+				}
+				if !strings.Contains(r.URL.Query().Get("fields"), "isCustomerGroup") {
+					t.Errorf("fields do not request isCustomerGroup: %s", r.URL.RawQuery)
+				}
+				encodeJSON(t, w, map[string]any{"id": testGroupID, "isCustomerGroup": true})
+			})
+			defer server.Close()
+
+			group, err := tc.call(client)
+			if err != nil {
+				t.Fatalf(fmtUnexpectedError, err)
+			}
+			if group.IsCustomerGroup != tc.wantResponse {
+				t.Fatalf("IsCustomerGroup = %v, want %v", group.IsCustomerGroup, tc.wantResponse)
+			}
+		})
+	}
+}
