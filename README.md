@@ -276,7 +276,10 @@ project, err := client.CreateProjectFromTemplate(ctx, youtrack.ProjectTemplateHe
 ```
 
 The template attaches Priority, Type and State with bundles that belong to the
-new project, and Assignee. `ProjectTemplateScrum` and `ProjectTemplateKanban`
+new project, and Assignee. To give these fields values of your own, attach
+them with `AddProjectCustomField` and a bundle you manage: YouTrack updates the
+template's attachment in place, and the client clears the template's default
+value first so that YouTrack does not copy it into your bundle. `ProjectTemplateScrum` and `ProjectTemplateKanban`
 work the same way; only a helpdesk project can be told apart afterwards.
 
 A customer group (YouTrack 2026.2+) controls which reporters of a helpdesk

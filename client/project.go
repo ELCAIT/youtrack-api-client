@@ -352,8 +352,68 @@ func (c *Client) GetProjectCustomField(ctx context.Context, projectID, fieldID s
 	return &field, nil
 }
 
-// AddProjectCustomField attaches a custom field to a project.
+// projectCustomFieldDefaultsReset is the body that clears the default values
+// of a project custom field. Unlike ProjectCustomFieldUpsertPayload, it sends
+// an empty defaultValues list instead of leaving the field out.
+type projectCustomFieldDefaultsReset struct {
+	DefaultValues []ProjectCustomFieldValueRef `json:"defaultValues"`
+	Type          string                       `json:"$type,omitempty"`
+}
+
+// clearDefaultsBeforeBundleSwitch clears the default values of current when
+// payload moves it to another bundle. YouTrack otherwise copies the old default
+// value into the new bundle (checked on 2026.2 and 2026.3, even when the same
+// request sets other default values), so a bundle managed elsewhere — a helpdesk
+// project's Priority moved off the "Normal" default of its template bundle, for
+// instance — would gain a value nobody asked for. current is nil when the field
+// is not attached yet.
+func (c *Client) clearDefaultsBeforeBundleSwitch(ctx context.Context, projectID string, current *ProjectCustomField, payload ProjectCustomFieldUpsertPayload) error {
+	if current == nil || payload.Bundle == nil || current.Bundle == nil ||
+		current.Bundle.ID == payload.Bundle.ID || len(current.DefaultValues) == 0 {
+		return nil
+	}
+
+	reset := projectCustomFieldDefaultsReset{DefaultValues: []ProjectCustomFieldValueRef{}, Type: current.Type}
+	endpoint := c.buildURL(projectsAPIPath, []string{projectID, projectCustomFieldsSubPath, current.ID}, fieldsQuery("id"))
+	if _, err := sendJSON(ctx, c, httpMethodPost, endpoint, reset, "clear project custom field default values"); err != nil {
+		return err
+	}
+
+	return nil
+}
+
+// attachedProjectCustomField returns the attachment of the global custom field
+// fieldID to the project, or nil when it is not attached.
+func (c *Client) attachedProjectCustomField(ctx context.Context, projectID, fieldID string) (*ProjectCustomField, error) {
+	fields, err := c.GetProjectCustomFields(ctx, projectID)
+	if err != nil {
+		return nil, err
+	}
+
+	for i := range fields {
+		if fields[i].Field != nil && fields[i].Field.ID == fieldID {
+			return &fields[i], nil
+		}
+	}
+
+	return nil, nil
+}
+
+// AddProjectCustomField attaches a custom field to a project. A field that is
+// already attached, as by a project template, is updated in place: YouTrack
+// keeps the attachment and its ID. When that moves the field to another
+// bundle, its default values are cleared first (see UpdateProjectCustomField).
 func (c *Client) AddProjectCustomField(ctx context.Context, projectID string, payload ProjectCustomFieldUpsertPayload) (*ProjectCustomField, error) {
+	if payload.Bundle != nil && payload.Field != nil {
+		current, err := c.attachedProjectCustomField(ctx, projectID, payload.Field.ID)
+		if err != nil {
+			return nil, fmt.Errorf("failed to add project custom field: %w", err)
+		}
+		if err := c.clearDefaultsBeforeBundleSwitch(ctx, projectID, current, payload); err != nil {
+			return nil, fmt.Errorf("failed to add project custom field: %w", err)
+		}
+	}
+
 	rb, err := json.Marshal(payload)
 	if err != nil {
 		return nil, fmt.Errorf(errMarshalProjectCustomField, err)
@@ -379,7 +439,22 @@ func (c *Client) AddProjectCustomField(ctx context.Context, projectID string, pa
 }
 
 // UpdateProjectCustomField updates a custom field attachment in a project.
+//
+// When payload moves the field to another bundle, the field's default values
+// are cleared before the switch: YouTrack would otherwise copy the old default
+// value into the new bundle. The defaults in payload, if any, then apply. Values
+// that issues of the project already use are still carried over by YouTrack.
 func (c *Client) UpdateProjectCustomField(ctx context.Context, projectID, fieldID string, payload ProjectCustomFieldUpsertPayload) (*ProjectCustomField, error) {
+	if payload.Bundle != nil {
+		current, err := c.GetProjectCustomField(ctx, projectID, fieldID)
+		if err != nil {
+			return nil, fmt.Errorf("failed to update project custom field: %w", err)
+		}
+		if err := c.clearDefaultsBeforeBundleSwitch(ctx, projectID, current, payload); err != nil {
+			return nil, fmt.Errorf("failed to update project custom field: %w", err)
+		}
+	}
+
 	rb, err := json.Marshal(payload)
 	if err != nil {
 		return nil, fmt.Errorf(errMarshalProjectCustomField, err)

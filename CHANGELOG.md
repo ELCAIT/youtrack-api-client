@@ -15,6 +15,11 @@ FEATURES:
   named by `YOUTRACK_TEST_HELPDESK_PROJECT`, or a throwaway one.
 
 BUG FIXES:
+- `AddProjectCustomField` and `UpdateProjectCustomField` clear the field's default values before moving it to another
+  bundle. YouTrack copies the old default value into the new bundle otherwise, even when the same request sets other
+  defaults, so taking over a field a project template attached — a helpdesk project's Priority, whose template
+  default is `Normal` — added `Normal` to a bundle managed elsewhere. `AddProjectCustomField` on a field that is
+  already attached updates that attachment in place, as YouTrack does.
 - `DeleteGroup` returns once the group reads as gone, waiting up to 15 seconds. YouTrack applies a group delete a few
   seconds after acknowledging it and keeps the group's name reserved until then, so creating a group with the same
   name right after the delete, as a Terraform replacement does, failed with `409 NestedUserGroup is not unique`.
