@@ -9,7 +9,12 @@ import (
 	"net/http"
 	"net/url"
 	"strconv"
+	"time"
 )
+
+// groupDeletePollTimeout bounds the wait for a group delete to be applied,
+// which took up to 5 seconds on YouTrack 2026.2 and 2026.3.
+const groupDeletePollTimeout = 15 * time.Second
 
 const (
 	youtrackUsersAPIPath  = "api/users"
@@ -254,7 +259,12 @@ func isRetryableMembershipEndpointError(err error) bool {
 
 // DeleteGroup deletes a YouTrack group by ID. The successorID is the ID of
 // the group that will receive the users of the deleted group; the YouTrack API
-// requires this parameter.
+// requires this parameter for a standard group.
+//
+// YouTrack acknowledges the delete before applying it, and keeps the group's
+// name reserved until then (a create with the same name answers 409), so
+// DeleteGroup returns once the group reads as gone, waiting up to
+// groupDeletePollTimeout.
 func (c *Client) DeleteGroup(ctx context.Context, groupID, successorID string) error {
 	attempts := []string{
 		fmt.Sprintf("%s/%s/%s?successor=%s", c.HostURL, hubRestUserGroupsAPIPath, url.PathEscape(groupID), url.QueryEscape(successorID)),
@@ -271,7 +281,10 @@ func (c *Client) DeleteGroup(ctx context.Context, groupID, successorID string) e
 
 		_, err = c.doRequest(req)
 		if err == nil {
-			return nil
+			return awaitAsyncProcessingWithin(ctx, groupDeletePollTimeout, func(attemptCtx context.Context) bool {
+				_, getErr := c.GetGroupByID(attemptCtx, groupID)
+				return IsNotFoundError(getErr)
+			})
 		}
 
 		if isRetryableMembershipEndpointError(err) {

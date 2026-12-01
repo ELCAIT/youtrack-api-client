@@ -531,11 +531,17 @@ func (c *Client) logFailure(req *http.Request, started time.Time, err error) {
 // combination that stalls a controller's worker goroutines and delays its
 // shutdown.
 func awaitAsyncProcessing(ctx context.Context, settled func(context.Context) bool) error {
+	return awaitAsyncProcessingWithin(ctx, asyncPollTimeout, settled)
+}
+
+// awaitAsyncProcessingWithin is awaitAsyncProcessing with a poll budget of
+// timeout, for a write YouTrack is known to apply more slowly than most.
+func awaitAsyncProcessingWithin(ctx context.Context, timeout time.Duration, settled func(context.Context) bool) error {
 	if settled(ctx) {
 		return nil
 	}
 
-	deadline := time.NewTimer(asyncPollTimeout)
+	deadline := time.NewTimer(timeout)
 	defer deadline.Stop()
 
 	ticker := time.NewTicker(asyncPollInterval)

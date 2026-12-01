@@ -10,6 +10,9 @@ FEATURES:
   `YOUTRACK_TEST_HELPDESK_PROJECT` names a helpdesk project.
 
 BUG FIXES:
+- `DeleteGroup` returns once the group reads as gone, waiting up to 15 seconds. YouTrack applies a group delete a few
+  seconds after acknowledging it and keeps the group's name reserved until then, so creating a group with the same
+  name right after the delete, as a Terraform replacement does, failed with `409 NestedUserGroup is not unique`.
 - `AddUserToGroup` and `RemoveUserFromGroup` now use YouTrack's documented `/api/groups/{id}/ownUsers` endpoint
   instead of trying Hub's membership endpoints in turn. The Hub endpoints answer a YouTrack id (such as the one
   `CreateGroup` returns) with 404 or 405, so adding a member failed with `405 Method Not Allowed` on YouTrack 2026.2

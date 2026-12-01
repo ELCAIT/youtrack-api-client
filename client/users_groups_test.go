@@ -193,10 +193,21 @@ func TestGetAllUsersGroup(t *testing.T) {
 
 // --- DeleteGroup ---
 
-func newDeleteGroupHandler(t *testing.T, statusCode int, deleteCalled *bool) http.HandlerFunc {
+// newDeleteGroupHandler answers the DELETE with statusCode, then a read of the
+// group with 200 readsBeforeGone times and 404 after that, counting the reads.
+func newDeleteGroupHandler(t *testing.T, statusCode int, deleteCalled *bool, readsBeforeGone int, reads *int) http.HandlerFunc {
 	t.Helper()
 
 	return func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodGet {
+			*reads++
+			if *reads <= readsBeforeGone {
+				encodeJSON(t, w, map[string]string{"id": testGroupID})
+				return
+			}
+			w.WriteHeader(http.StatusNotFound)
+			return
+		}
 		if r.Method != http.MethodDelete {
 			t.Errorf(errUnexpectedMethod, r.Method)
 		}
@@ -212,16 +223,27 @@ func TestDeleteGroup(t *testing.T) {
 	t.Parallel()
 
 	tests := []struct {
-		name           string
-		statusCode     int
-		wantDeleteCall bool
-		wantErr        bool
+		name            string
+		statusCode      int
+		readsBeforeGone int
+		wantDeleteCall  bool
+		wantReads       int
+		wantErr         bool
 	}{
 		{
 			name:           "success sends DELETE with successor param",
 			statusCode:     http.StatusOK,
 			wantDeleteCall: true,
+			wantReads:      1,
 			wantErr:        false,
+		},
+		{
+			// YouTrack applies the delete after acknowledging it.
+			name:            "waits until the group reads as gone",
+			statusCode:      http.StatusOK,
+			readsBeforeGone: 2,
+			wantDeleteCall:  true,
+			wantReads:       3,
 		},
 		{
 			name:           "404 returns error when no endpoint variant accepts delete",
@@ -236,8 +258,9 @@ func TestDeleteGroup(t *testing.T) {
 			t.Parallel()
 
 			deleteCalled := false
+			reads := 0
 
-			client, server := newTestClient(t, newDeleteGroupHandler(t, tc.statusCode, &deleteCalled))
+			client, server := newTestClient(t, newDeleteGroupHandler(t, tc.statusCode, &deleteCalled, tc.readsBeforeGone, &reads))
 			defer server.Close()
 
 			err := client.DeleteGroup(context.Background(), testGroupID, testAllUsersGroupID)
@@ -249,6 +272,9 @@ func TestDeleteGroup(t *testing.T) {
 			}
 			if tc.wantDeleteCall && !deleteCalled {
 				t.Fatal("expected DELETE request to be called")
+			}
+			if reads != tc.wantReads {
+				t.Fatalf("group reads = %d, want %d", reads, tc.wantReads)
 			}
 		})
 	}
