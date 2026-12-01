@@ -14,7 +14,7 @@ import (
 
 const (
 	projectsAPIPath    = "api/admin/projects"
-	projectFields      = "id,name,shortName,description,leader(id,login,name),archived,template,fromEmail,replyToEmail,$type"
+	projectFields      = "id,name,shortName,description,leader(id,login,name),archived,template,fromEmail,replyToEmail,plugins(helpDeskSettings(enabled)),$type"
 	projectFieldsParam = "fields=" + projectFields
 
 	projectCustomFieldsSubPath = "customFields"
@@ -26,9 +26,29 @@ const (
 	projectTimeTrackingFields  = "fields=id,enabled,estimate(id,field(id,name)),timeSpent(id,field(id,name)),$type"
 	projectTimeTrackingFmt     = "%s/%s/%s/%s?%s"
 
+	projectTemplateQueryParam = "template"
+
 	errMarshalProject             = "failed to marshal project: %w"
 	errMarshalProjectCustomField  = "failed to marshal project custom field: %w"
 	errMarshalProjectTimeTracking = "failed to marshal project time tracking settings: %w"
+)
+
+// Project templates a project can be created from with CreateProjectFromTemplate.
+// A template only sets the project up when it is created: it cannot be applied
+// to an existing project, and only a helpdesk project can be told apart
+// afterwards (Project.IsHelpdesk).
+const (
+	// ProjectTemplateDefault is the template CreateProject uses.
+	ProjectTemplateDefault = "default"
+	// ProjectTemplateScrum sets the project up for Scrum, with sprints.
+	ProjectTemplateScrum = "scrum"
+	// ProjectTemplateKanban sets the project up for Kanban, with stages.
+	ProjectTemplateKanban = "kanban"
+	// ProjectTemplateHelpdesk creates a helpdesk project, with reporters,
+	// channels and customer groups. Helpdesk cannot be enabled on a project
+	// created otherwise. The template attaches Priority, Type and State with
+	// bundles of their own, and the Assignee field.
+	ProjectTemplateHelpdesk = "helpdesk"
 )
 
 // UserRef represents a minimal reference to a YouTrack user.
@@ -50,7 +70,25 @@ type Project struct {
 	Template     bool     `json:"template,omitempty"`
 	FromEmail    string   `json:"fromEmail,omitempty"`
 	ReplyToEmail string   `json:"replyToEmail,omitempty"`
-	Type         string   `json:"$type,omitempty"`
+	// Plugins carries the project's helpdesk setting. It is read-only: helpdesk
+	// is chosen when the project is created (ProjectTemplateHelpdesk).
+	Plugins *ProjectPlugins `json:"plugins,omitempty"`
+	Type    string          `json:"$type,omitempty"`
+}
+
+// ProjectPlugins holds the per-project settings of optional YouTrack features.
+type ProjectPlugins struct {
+	HelpDeskSettings *ProjectHelpDeskSettings `json:"helpDeskSettings,omitempty"`
+}
+
+// ProjectHelpDeskSettings tells whether a project is a helpdesk project.
+type ProjectHelpDeskSettings struct {
+	Enabled bool `json:"enabled"`
+}
+
+// IsHelpdesk reports whether the project is a helpdesk project.
+func (p *Project) IsHelpdesk() bool {
+	return p != nil && p.Plugins != nil && p.Plugins.HelpDeskSettings != nil && p.Plugins.HelpDeskSettings.Enabled
 }
 
 // ProjectCreatePayload is the request body for creating a project.
@@ -132,14 +170,25 @@ type ProjectTimeTrackingUpdatePayload struct {
 	TimeSpent *ProjectCustomFieldTimeRef `json:"timeSpent,omitempty"`
 }
 
-// CreateProject creates a new project in YouTrack.
+// CreateProject creates a new project in YouTrack, from the default template.
 func (c *Client) CreateProject(ctx context.Context, payload ProjectCreatePayload) (*Project, error) {
+	return c.CreateProjectFromTemplate(ctx, "", payload)
+}
+
+// CreateProjectFromTemplate creates a new project from one of the
+// ProjectTemplate* templates; an empty template is the default one. YouTrack
+// answers an unknown template with 404.
+func (c *Client) CreateProjectFromTemplate(ctx context.Context, template string, payload ProjectCreatePayload) (*Project, error) {
 	rb, err := json.Marshal(payload)
 	if err != nil {
 		return nil, fmt.Errorf(errMarshalProject, err)
 	}
 
-	endpoint := fmt.Sprintf(pathWithFieldsFormat, c.HostURL, projectsAPIPath, projectFieldsParam)
+	query := fieldsQuery(projectFields)
+	if template != "" {
+		query.Set(projectTemplateQueryParam, template)
+	}
+	endpoint := c.buildURL(projectsAPIPath, nil, query)
 	req, err := http.NewRequestWithContext(ctx, httpMethodPost, endpoint, bytes.NewReader(rb))
 	if err != nil {
 		return nil, fmt.Errorf("failed to create project request: %w", err)

@@ -263,6 +263,22 @@ left as it is. Things to know:
 
 ## Helpdesk customer groups (undocumented API)
 
+A helpdesk project is created from the helpdesk template; helpdesk cannot be
+enabled on an existing project:
+
+```go
+project, err := client.CreateProjectFromTemplate(ctx, youtrack.ProjectTemplateHelpdesk, youtrack.ProjectCreatePayload{
+	Name:      "Support",
+	ShortName: "SUP",
+	Leader:    &youtrack.UserRef{ID: leaderID},
+})
+// project.IsHelpdesk() reports true, here and on GetProject.
+```
+
+The template attaches Priority, Type and State with bundles that belong to the
+new project, and Assignee. `ProjectTemplateScrum` and `ProjectTemplateKanban`
+work the same way; only a helpdesk project can be told apart afterwards.
+
 A customer group (YouTrack 2026.2+) controls which reporters of a helpdesk
 project see each other's tickets. It is a group created with
 `IsCustomerGroup`, added to the project's customer group catalog, and
@@ -378,7 +394,7 @@ Set the following environment variables:
 - Optional: `YOUTRACK_TEST_APP_NAME` (app to exercise in the apps suite; defaults to the first app reported)
 - Optional: `YOUTRACK_TEST_PROJECT_LEADER` (leader for the throwaway project the apps suite creates; defaults to `admin`)
 - Optional: `YOUTRACK_RUN_APPS_ALL_PROJECTS_TEST=1` (enables the `EnableAppForAllProjects` check)
-- Optional: `YOUTRACK_TEST_HELPDESK_PROJECT` (short name or ID of an existing helpdesk project; enables the customer group lifecycle test, which adds a throwaway customer group to the project's catalog and removes it again)
+- Optional: `YOUTRACK_TEST_HELPDESK_PROJECT` (short name or ID of an existing helpdesk project for the customer group lifecycle test; without it the test creates a throwaway helpdesk project and deletes it again)
 - Optional: `YOUTRACK_RUN_MAILBOX_INTEGRATION_TESTS=1` (enables the mailbox integration suite; it creates mailboxes pointing at a non-existent host plus a throwaway project, briefly changes the mailbox poll schedule and restores it)
 
 Run only integration tests:

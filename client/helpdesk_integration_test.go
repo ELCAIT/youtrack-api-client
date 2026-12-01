@@ -9,20 +9,97 @@ import (
 	"time"
 )
 
-// helpdeskProjectEnv names an existing helpdesk project (short name or database
-// ID) the helpdesk integration test may add customer groups to.
+// helpdeskProjectEnv optionally names an existing helpdesk project (short name
+// or database ID) the helpdesk integration test adds customer groups to. When
+// it is not set, the test creates a throwaway helpdesk project and deletes it
+// again.
 const helpdeskProjectEnv = "YOUTRACK_TEST_HELPDESK_PROJECT"
 
 func requireHelpdeskProject(t *testing.T) (*Client, context.Context, string) {
 	t.Helper()
 
 	client, ctx := requireIntegrationConfig(t)
-	project := strings.TrimSpace(os.Getenv(helpdeskProjectEnv))
-	if project == "" {
-		t.Skipf("skipping helpdesk integration tests: set %s to a helpdesk project", helpdeskProjectEnv)
+	if project := strings.TrimSpace(os.Getenv(helpdeskProjectEnv)); project != "" {
+		return client, ctx, project
 	}
 
-	return client, ctx, project
+	return client, ctx, createIntegrationHelpdeskProject(t, ctx, client).ID
+}
+
+// createIntegrationHelpdeskProject creates a helpdesk project that is deleted
+// when the test ends, and checks that YouTrack reports it as one.
+func createIntegrationHelpdeskProject(t *testing.T, ctx context.Context, client *Client) *Project {
+	t.Helper()
+
+	leader, err := client.GetUserByLogin(ctx, defaultIntegrationLeader)
+	if err != nil {
+		t.Skipf("skipping helpdesk integration tests: cannot resolve project leader %q: %v", defaultIntegrationLeader, err)
+	}
+
+	stamp := integrationStamp()
+	project, err := client.CreateProjectFromTemplate(ctx, ProjectTemplateHelpdesk, ProjectCreatePayload{
+		Name:      "IT Helpdesk " + stamp,
+		ShortName: "ITHD" + stamp,
+		Leader:    &UserRef{ID: leader.Id},
+	})
+	if err != nil {
+		t.Fatalf("failed to create helpdesk project: %v", err)
+	}
+	t.Cleanup(func() {
+		if err := client.DeleteProject(context.Background(), project.ID); err != nil {
+			t.Errorf("failed to delete helpdesk project %s: %v", project.ID, err)
+		}
+	})
+
+	if !project.IsHelpdesk() {
+		t.Fatalf("project created from the helpdesk template is not a helpdesk project: %+v", project.Plugins)
+	}
+	read, err := client.GetProject(ctx, project.ID)
+	if err != nil {
+		t.Fatalf("failed to read back helpdesk project: %v", err)
+	}
+	if !read.IsHelpdesk() {
+		t.Fatal("helpdesk project reads back as a standard project")
+	}
+
+	return project
+}
+
+// TestIntegrationYouTrackProjectTemplates checks that only the helpdesk
+// template makes a helpdesk project, and that an unknown template is refused.
+func TestIntegrationYouTrackProjectTemplates(t *testing.T) {
+	client, ctx := requireIntegrationConfig(t)
+
+	createIntegrationHelpdeskProject(t, ctx, client)
+
+	leader, err := client.GetUserByLogin(ctx, defaultIntegrationLeader)
+	if err != nil {
+		t.Skipf("skipping: cannot resolve project leader %q: %v", defaultIntegrationLeader, err)
+	}
+
+	for _, template := range []string{"", ProjectTemplateScrum} {
+		stamp := integrationStamp()
+		project, err := client.CreateProjectFromTemplate(ctx, template, ProjectCreatePayload{
+			Name: "IT Template " + stamp, ShortName: "ITTP" + stamp, Leader: &UserRef{ID: leader.Id},
+		})
+		if err != nil {
+			t.Fatalf("failed to create project from template %q: %v", template, err)
+		}
+		if err := client.DeleteProject(ctx, project.ID); err != nil {
+			t.Errorf("failed to delete project %s: %v", project.ID, err)
+		}
+		if project.IsHelpdesk() {
+			t.Fatalf("project from template %q is a helpdesk project", template)
+		}
+	}
+
+	stamp := integrationStamp()
+	_, err = client.CreateProjectFromTemplate(ctx, "bogus", ProjectCreatePayload{
+		Name: "IT Template " + stamp, ShortName: "ITTP" + stamp, Leader: &UserRef{ID: leader.Id},
+	})
+	if !IsNotFoundError(err) {
+		t.Fatalf("unknown template: error = %v, want a not found error", err)
+	}
 }
 
 func helpdeskGroupIDs(t *testing.T, list func(context.Context, string) ([]HelpdeskGroup, error), ctx context.Context, project string) map[string]bool {
