@@ -53,7 +53,7 @@ const (
 )
 
 // Version is the client version reported in the User-Agent header.
-const Version = "1.16.0"
+const Version = "1.18.0"
 
 // HTTPError represents an HTTP error response.
 //
