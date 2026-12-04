@@ -9,9 +9,11 @@ FEATURES:
   `GetIssueLinkTypeByID`), because a bare struct turns both flags off.
 
 BUG FIXES:
+- `Version` is now `1.18.0`; it had not been bumped for 1.17.0 and still reported `1.16.0` in the User-Agent.
+
+IMPROVEMENTS:
 - `CreateIssueLinkType` always sends `directed` and `aggregation`. YouTrack defaults both to `false`, so a created
   link type is the same as before; the flags are now explicit rather than left to the server default.
-- `Version` is now `1.18.0`; it had not been bumped for 1.17.0 and still reported `1.16.0` in the User-Agent.
 
 ## 1.17.0
 FEATURES:
