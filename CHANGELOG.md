@@ -3,12 +3,14 @@ FEATURES:
 - `GetIssueLinkTypeByName` returns the issue link type with exactly the given name. It reads every page of link types
   (100 at a time), and a name that differs only in case is not a match, unlike the bundle `...ByName` lookups, because
   callers take the result over and update it. The error satisfies `IsNotFound` when there is no match.
+- `ReplaceIssueLinkType` updates a link type and always sends `directed` and `aggregation`, so `false` turns a flag
+  off. `UpdateIssueLinkType` leaves a `false` flag out, so it can never turn one off. Its behaviour is unchanged so
+  that partial updates keep working. Pass `ReplaceIssueLinkType` the complete link type (for example one read with
+  `GetIssueLinkTypeByID`), because a bare struct turns both flags off.
 
 BUG FIXES:
-- `CreateIssueLinkType` and `UpdateIssueLinkType` always send `directed` and `aggregation`. They were left out when
-  `false`, so an update could never turn either flag off: YouTrack kept `true` and the caller read it back unchanged.
-  A caller that updates with a bare `IssueLinkType{Name: ...}` now turns both flags off, so it must start from the
-  current link type; `IssueLinkType` also marshals both fields even when `false`.
+- `CreateIssueLinkType` always sends `directed` and `aggregation`. YouTrack defaults both to `false`, so a created
+  link type is the same as before; the flags are now explicit rather than left to the server default.
 - `Version` is now `1.18.0`; it had not been bumped for 1.17.0 and still reported `1.16.0` in the User-Agent.
 
 ## 1.17.0

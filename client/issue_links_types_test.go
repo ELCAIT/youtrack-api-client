@@ -355,39 +355,41 @@ func TestGetIssueLinkTypeByName(t *testing.T) {
 	}
 }
 
-// TestIssueLinkTypeWritesSendFalseFlags checks that a write turns a flag off:
-// directed and aggregation must be in the body even when they are false.
-func TestIssueLinkTypeWritesSendFalseFlags(t *testing.T) {
+// TestIssueLinkTypeWriteFlags checks which writes send directed and
+// aggregation: create and replace always do, so false turns a flag off, while
+// update leaves out a false flag, so a partial update keeps it.
+func TestIssueLinkTypeWriteFlags(t *testing.T) {
 	t.Parallel()
 
-	writes := []struct {
-		name string
-		want bool
-		call func(*Client, bool) error
-	}{}
-	for _, want := range []bool{false, true} {
-		lt := IssueLinkType{Name: testIssueLinkTypeNameClient, Directed: want, Aggregation: want}
-		writes = append(writes,
-			struct {
-				name string
-				want bool
-				call func(*Client, bool) error
-			}{fmt.Sprintf("create %t", want), want, func(c *Client, _ bool) error {
-				_, err := c.CreateIssueLinkType(context.Background(), lt)
-				return err
-			}},
-			struct {
-				name string
-				want bool
-				call func(*Client, bool) error
-			}{fmt.Sprintf("update %t", want), want, func(c *Client, _ bool) error {
-				_, err := c.UpdateIssueLinkType(context.Background(), testIssueLinkTypeIDClient, lt)
-				return err
-			}},
-		)
+	type write func(*Client, IssueLinkType) error
+	create := func(c *Client, lt IssueLinkType) error {
+		_, err := c.CreateIssueLinkType(context.Background(), lt)
+		return err
+	}
+	update := func(c *Client, lt IssueLinkType) error {
+		_, err := c.UpdateIssueLinkType(context.Background(), testIssueLinkTypeIDClient, lt)
+		return err
+	}
+	replace := func(c *Client, lt IssueLinkType) error {
+		_, err := c.ReplaceIssueLinkType(context.Background(), testIssueLinkTypeIDClient, lt)
+		return err
 	}
 
-	for _, tc := range writes {
+	tests := []struct {
+		name        string
+		call        write
+		flag        bool
+		wantPresent bool
+	}{
+		{name: "create false", call: create, flag: false, wantPresent: true},
+		{name: "create true", call: create, flag: true, wantPresent: true},
+		{name: "update false keeps the flags", call: update, flag: false, wantPresent: false},
+		{name: "update true", call: update, flag: true, wantPresent: true},
+		{name: "replace false", call: replace, flag: false, wantPresent: true},
+		{name: "replace true", call: replace, flag: true, wantPresent: true},
+	}
+
+	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
 
@@ -404,12 +406,14 @@ func TestIssueLinkTypeWritesSendFalseFlags(t *testing.T) {
 			})
 			defer server.Close()
 
-			if err := tc.call(client, tc.want); err != nil {
+			lt := IssueLinkType{Name: testIssueLinkTypeNameClient, Directed: tc.flag, Aggregation: tc.flag}
+			if err := tc.call(client, lt); err != nil {
 				t.Fatalf(fmtUnexpectedError, err)
 			}
 			for _, key := range []string{"directed", "aggregation"} {
-				if value, ok := sent[key]; !ok || value != tc.want {
-					t.Errorf("body %v: %s = %v (present: %t), want %t", sent, key, value, ok, tc.want)
+				value, ok := sent[key]
+				if ok != tc.wantPresent || (ok && value != tc.flag) {
+					t.Errorf("body %v: %s = %v (present: %t), want present %t with %t", sent, key, value, ok, tc.wantPresent, tc.flag)
 				}
 			}
 		})

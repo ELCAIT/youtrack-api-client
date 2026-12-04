@@ -6,7 +6,7 @@ import (
 	"time"
 )
 
-func TestIntegrationYouTrackIssueLinkTypeByName(t *testing.T) {
+func TestIntegrationYouTrackIssueLinkTypeLifecycle(t *testing.T) {
 	client, ctx := requireIntegrationConfig(t)
 
 	name := fmt.Sprintf("Client IT Link %d", time.Now().UnixMilli())
@@ -14,6 +14,7 @@ func TestIntegrationYouTrackIssueLinkTypeByName(t *testing.T) {
 		Name:           name,
 		SourceToTarget: name + " out",
 		TargetToSource: name + " in",
+		Directed:       true,
 	})
 	if err != nil {
 		t.Fatalf("failed to create issue link type: %v", err)
@@ -34,5 +35,24 @@ func TestIntegrationYouTrackIssueLinkTypeByName(t *testing.T) {
 
 	if _, err := client.GetIssueLinkTypeByName(ctx, name+" missing"); !IsNotFound(err) {
 		t.Fatalf("expected not found for a missing name, got %v", err)
+	}
+
+	renamed := name + " renamed"
+	updated, err := client.UpdateIssueLinkType(ctx, created.ID, IssueLinkType{Name: renamed})
+	if err != nil {
+		t.Fatalf("UpdateIssueLinkType: %v", err)
+	}
+	if updated.Name != renamed || !updated.Directed {
+		t.Fatalf("partial update: got name %q directed %t, want %q and still directed", updated.Name, updated.Directed, renamed)
+	}
+
+	current := *updated
+	current.Directed = false
+	replaced, err := client.ReplaceIssueLinkType(ctx, created.ID, current)
+	if err != nil {
+		t.Fatalf("ReplaceIssueLinkType: %v", err)
+	}
+	if replaced.Directed || replaced.Name != renamed {
+		t.Fatalf("replace: got name %q directed %t, want %q and undirected", replaced.Name, replaced.Directed, renamed)
 	}
 }

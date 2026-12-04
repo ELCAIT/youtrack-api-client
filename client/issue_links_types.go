@@ -32,14 +32,42 @@ type IssueLinkType struct {
 	Name           string `json:"name,omitempty"`
 	SourceToTarget string `json:"sourceToTarget,omitempty"`
 	TargetToSource string `json:"targetToSource,omitempty"`
-	// Directed and Aggregation are always sent, so that false turns a flag off.
-	Directed                bool   `json:"directed"`
-	Aggregation             bool   `json:"aggregation"`
+	// Directed and Aggregation are left out of the JSON when false, so that
+	// UpdateIssueLinkType with a partial struct keeps them. Use
+	// ReplaceIssueLinkType to turn either flag off.
+	Directed                bool   `json:"directed,omitempty"`
+	Aggregation             bool   `json:"aggregation,omitempty"`
 	ReadOnly                bool   `json:"readOnly,omitempty"`
 	LocalizedName           string `json:"localizedName,omitempty"`
 	LocalizedSourceToTarget string `json:"localizedSourceToTarget,omitempty"`
 	LocalizedTargetToSource string `json:"localizedTargetToSource,omitempty"`
 	Type                    string `json:"$type,omitempty"`
+}
+
+// issueLinkTypeWritePayload is the body of a write that sends the whole link
+// type: unlike IssueLinkType, it keeps directed and aggregation when false.
+type issueLinkTypeWritePayload struct {
+	Name                    string `json:"name,omitempty"`
+	SourceToTarget          string `json:"sourceToTarget,omitempty"`
+	TargetToSource          string `json:"targetToSource,omitempty"`
+	Directed                bool   `json:"directed"`
+	Aggregation             bool   `json:"aggregation"`
+	LocalizedName           string `json:"localizedName,omitempty"`
+	LocalizedSourceToTarget string `json:"localizedSourceToTarget,omitempty"`
+	LocalizedTargetToSource string `json:"localizedTargetToSource,omitempty"`
+}
+
+func newIssueLinkTypeWritePayload(t IssueLinkType) issueLinkTypeWritePayload {
+	return issueLinkTypeWritePayload{
+		Name:                    t.Name,
+		SourceToTarget:          t.SourceToTarget,
+		TargetToSource:          t.TargetToSource,
+		Directed:                t.Directed,
+		Aggregation:             t.Aggregation,
+		LocalizedName:           t.LocalizedName,
+		LocalizedSourceToTarget: t.LocalizedSourceToTarget,
+		LocalizedTargetToSource: t.LocalizedTargetToSource,
+	}
 }
 
 // GetAllIssueLinkTypes returns all issue link types.
@@ -128,20 +156,10 @@ func (c *Client) GetIssueLinkTypeByID(ctx context.Context, id string) (*IssueLin
 	return &issueLinkType, nil
 }
 
-// CreateIssueLinkType creates a new issue link type.
+// CreateIssueLinkType creates a new issue link type. It sends directed and
+// aggregation even when false, so the link type gets exactly the given flags.
 func (c *Client) CreateIssueLinkType(ctx context.Context, issueLinkType IssueLinkType) (*IssueLinkType, error) {
-	payload := IssueLinkType{
-		Name:                    issueLinkType.Name,
-		SourceToTarget:          issueLinkType.SourceToTarget,
-		TargetToSource:          issueLinkType.TargetToSource,
-		Directed:                issueLinkType.Directed,
-		Aggregation:             issueLinkType.Aggregation,
-		LocalizedName:           issueLinkType.LocalizedName,
-		LocalizedSourceToTarget: issueLinkType.LocalizedSourceToTarget,
-		LocalizedTargetToSource: issueLinkType.LocalizedTargetToSource,
-	}
-
-	rb, err := json.Marshal(payload)
+	rb, err := json.Marshal(newIssueLinkTypeWritePayload(issueLinkType))
 	if err != nil {
 		return nil, fmt.Errorf(errMarshalIssueLinkType, err)
 	}
@@ -165,12 +183,12 @@ func (c *Client) CreateIssueLinkType(ctx context.Context, issueLinkType IssueLin
 	return &created, nil
 }
 
-// UpdateIssueLinkType updates an existing issue link type by ID. It sends the
-// whole IssueLinkType it is given, including directed and aggregation when they
-// are false, so a caller that only wants to change one field must start from the
-// current link type (GetIssueLinkTypeByID) rather than from a bare struct.
+// UpdateIssueLinkType updates an existing issue link type by ID. Fields left at
+// their zero value are not sent, so YouTrack keeps them: a partial struct
+// changes only what it sets, and directed or aggregation can be turned on but
+// never off. Use ReplaceIssueLinkType to set both flags exactly.
 func (c *Client) UpdateIssueLinkType(ctx context.Context, id string, issueLinkType IssueLinkType) (*IssueLinkType, error) {
-	payload := IssueLinkType{
+	return c.writeIssueLinkType(ctx, id, IssueLinkType{
 		Name:                    issueLinkType.Name,
 		SourceToTarget:          issueLinkType.SourceToTarget,
 		TargetToSource:          issueLinkType.TargetToSource,
@@ -179,8 +197,18 @@ func (c *Client) UpdateIssueLinkType(ctx context.Context, id string, issueLinkTy
 		LocalizedName:           issueLinkType.LocalizedName,
 		LocalizedSourceToTarget: issueLinkType.LocalizedSourceToTarget,
 		LocalizedTargetToSource: issueLinkType.LocalizedTargetToSource,
-	}
+	})
+}
 
+// ReplaceIssueLinkType updates an existing issue link type by ID and always
+// sends directed and aggregation, so false turns a flag off. Empty strings are
+// still not sent. Pass the complete desired link type, for example one read
+// with GetIssueLinkTypeByID and then changed: a bare struct turns both flags off.
+func (c *Client) ReplaceIssueLinkType(ctx context.Context, id string, issueLinkType IssueLinkType) (*IssueLinkType, error) {
+	return c.writeIssueLinkType(ctx, id, newIssueLinkTypeWritePayload(issueLinkType))
+}
+
+func (c *Client) writeIssueLinkType(ctx context.Context, id string, payload any) (*IssueLinkType, error) {
 	rb, err := json.Marshal(payload)
 	if err != nil {
 		return nil, fmt.Errorf(errMarshalIssueLinkType, err)
