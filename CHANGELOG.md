@@ -1,3 +1,16 @@
+## 1.18.0
+FEATURES:
+- `GetIssueLinkTypeByName` returns the issue link type with exactly the given name. It reads every page of link types
+  (100 at a time), and a name that differs only in case is not a match, unlike the bundle `...ByName` lookups, because
+  callers take the result over and update it. The error satisfies `IsNotFound` when there is no match.
+
+BUG FIXES:
+- `CreateIssueLinkType` and `UpdateIssueLinkType` always send `directed` and `aggregation`. They were left out when
+  `false`, so an update could never turn either flag off: YouTrack kept `true` and the caller read it back unchanged.
+  A caller that updates with a bare `IssueLinkType{Name: ...}` now turns both flags off, so it must start from the
+  current link type; `IssueLinkType` also marshals both fields even when `false`.
+- `Version` is now `1.18.0`; it had not been bumped for 1.17.0 and still reported `1.16.0` in the User-Agent.
+
 ## 1.17.0
 FEATURES:
 - Project templates: `CreateProjectFromTemplate` creates a project from `ProjectTemplateDefault`, `ProjectTemplateScrum`,

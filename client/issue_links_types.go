@@ -13,22 +13,28 @@ const (
 	issueLinkTypesAPIPath    = "api/issueLinkTypes"
 	issueLinkTypeFieldsParam = "fields=id,name,sourceToTarget,targetToSource,directed,aggregation,readOnly,localizedName,localizedSourceToTarget,localizedTargetToSource,$type"
 	allIssueLinkTypesPath    = pathWithFieldsFormat
+	issueLinkTypePagePath    = "%s/%s?%s&$top=%d&$skip=%d"
+	issueLinkTypePageSize    = 100
 	// resourceByIDWithFieldsFormat addresses a single entity by ID with a
 	// fields query: host, API path, ID, query. It is shared by several
 	// resources rather than specific to issue link types.
 	resourceByIDWithFieldsFormat = "%s/%s/%s?%s"
 
-	errMarshalIssueLinkType = "failed to marshal issue link type: %w"
+	errMarshalIssueLinkType         = "failed to marshal issue link type: %w"
+	errGetIssueLinkTypes            = "failed to get issue link types: %w"
+	errCreateGetIssueLinkTypesReq   = "failed to create get issue link types request: %w"
+	errUnmarshalIssueLinkTypesReply = "failed to unmarshal issue link types response: %w"
 )
 
 // IssueLinkType represents a YouTrack issue link type.
 type IssueLinkType struct {
-	ID                      string `json:"id,omitempty"`
-	Name                    string `json:"name,omitempty"`
-	SourceToTarget          string `json:"sourceToTarget,omitempty"`
-	TargetToSource          string `json:"targetToSource,omitempty"`
-	Directed                bool   `json:"directed,omitempty"`
-	Aggregation             bool   `json:"aggregation,omitempty"`
+	ID             string `json:"id,omitempty"`
+	Name           string `json:"name,omitempty"`
+	SourceToTarget string `json:"sourceToTarget,omitempty"`
+	TargetToSource string `json:"targetToSource,omitempty"`
+	// Directed and Aggregation are always sent, so that false turns a flag off.
+	Directed                bool   `json:"directed"`
+	Aggregation             bool   `json:"aggregation"`
 	ReadOnly                bool   `json:"readOnly,omitempty"`
 	LocalizedName           string `json:"localizedName,omitempty"`
 	LocalizedSourceToTarget string `json:"localizedSourceToTarget,omitempty"`
@@ -41,20 +47,64 @@ func (c *Client) GetAllIssueLinkTypes(ctx context.Context) ([]IssueLinkType, err
 	req, err := http.NewRequestWithContext(ctx, httpMethodGet,
 		fmt.Sprintf(allIssueLinkTypesPath, c.HostURL, issueLinkTypesAPIPath, issueLinkTypeFieldsParam), nil)
 	if err != nil {
-		return nil, fmt.Errorf("failed to create get issue link types request: %w", err)
+		return nil, fmt.Errorf(errCreateGetIssueLinkTypesReq, err)
 	}
 
 	body, err := c.doRequest(req)
 	if err != nil {
-		return nil, fmt.Errorf("failed to get issue link types: %w", err)
+		return nil, fmt.Errorf(errGetIssueLinkTypes, err)
 	}
 
 	var issueLinkTypes []IssueLinkType
 	if err := json.Unmarshal(body, &issueLinkTypes); err != nil {
-		return nil, fmt.Errorf("failed to unmarshal issue link types response: %w", err)
+		return nil, fmt.Errorf(errUnmarshalIssueLinkTypesReply, err)
 	}
 
 	return issueLinkTypes, nil
+}
+
+// GetIssueLinkTypeByName returns the issue link type whose name is exactly
+// name. It pages through every link type, so an instance with more than one
+// page of them is searched completely. Unlike the bundle lookups, a name that
+// differs only in case is not a match, because callers take the result over
+// (and update it): the error satisfies IsNotFound when there is no exact match.
+func (c *Client) GetIssueLinkTypeByName(ctx context.Context, name string) (*IssueLinkType, error) {
+	match, err := lookupByNamePaginated(ctx, issueLinkTypePageSize, name, c.getIssueLinkTypePage, issueLinkTypeName)
+	if err != nil {
+		return nil, fmt.Errorf(errGetIssueLinkTypes, err)
+	}
+	if match == nil || match.Name != name {
+		return nil, notFoundf("issue link type with name %q", name)
+	}
+
+	return match, nil
+}
+
+func issueLinkTypeName(t IssueLinkType) string { return t.Name }
+
+func (c *Client) getIssueLinkTypePage(ctx context.Context, skip int) ([]IssueLinkType, error) {
+	return fetchAndDecodePage(
+		ctx,
+		c,
+		pageFetchConfig{
+			PathFormat: issueLinkTypePagePath,
+			HostURL:    c.HostURL,
+			APIPath:    issueLinkTypesAPIPath,
+			Fields:     issueLinkTypeFieldsParam,
+			PageSize:   issueLinkTypePageSize,
+			ErrCreate:  errCreateGetIssueLinkTypesReq,
+			ErrFetch:   errGetIssueLinkTypes,
+		},
+		skip,
+		func(body []byte) ([]IssueLinkType, error) {
+			var items []IssueLinkType
+			if err := json.Unmarshal(body, &items); err != nil {
+				return nil, fmt.Errorf(errUnmarshalIssueLinkTypesReply, err)
+			}
+
+			return items, nil
+		},
+	)
 }
 
 // GetIssueLinkTypeByID returns a specific issue link type by ID.
@@ -115,7 +165,10 @@ func (c *Client) CreateIssueLinkType(ctx context.Context, issueLinkType IssueLin
 	return &created, nil
 }
 
-// UpdateIssueLinkType updates an existing issue link type by ID.
+// UpdateIssueLinkType updates an existing issue link type by ID. It sends the
+// whole IssueLinkType it is given, including directed and aggregation when they
+// are false, so a caller that only wants to change one field must start from the
+// current link type (GetIssueLinkTypeByID) rather than from a bare struct.
 func (c *Client) UpdateIssueLinkType(ctx context.Context, id string, issueLinkType IssueLinkType) (*IssueLinkType, error) {
 	payload := IssueLinkType{
 		Name:                    issueLinkType.Name,

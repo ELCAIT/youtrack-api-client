@@ -2,7 +2,11 @@ package youtrack
 
 import (
 	"context"
+	"encoding/json"
+	"fmt"
+	"io"
 	"net/http"
+	"strconv"
 	"testing"
 )
 
@@ -240,6 +244,173 @@ func TestDeleteIssueLinkType(t *testing.T) {
 			}
 			if err != nil {
 				t.Fatalf(fmtUnexpectedError, err)
+			}
+		})
+	}
+}
+
+func issueLinkTypePageHandler(t *testing.T, all []IssueLinkType) http.HandlerFunc {
+	t.Helper()
+
+	return func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodGet || r.URL.Path != "/"+issueLinkTypesAPIPath {
+			t.Errorf("unexpected request %s %s", r.Method, r.URL.Path)
+		}
+		if got := r.URL.Query().Get("fields"); got == "" {
+			t.Errorf("request has no fields parameter: %s", r.URL.RawQuery)
+		}
+		top, _ := strconv.Atoi(r.URL.Query().Get("$top"))
+		skip, _ := strconv.Atoi(r.URL.Query().Get("$skip"))
+		if skip > len(all) {
+			skip = len(all)
+		}
+		end := min(skip+top, len(all))
+		encodeJSON(t, w, all[skip:end])
+	}
+}
+
+func TestGetIssueLinkTypeByName(t *testing.T) {
+	t.Parallel()
+
+	manyOthers := make([]IssueLinkType, 0, issueLinkTypePageSize+1)
+	for i := range issueLinkTypePageSize {
+		manyOthers = append(manyOthers, IssueLinkType{ID: fmt.Sprintf("80-%d", i), Name: fmt.Sprintf("Other %d", i)})
+	}
+	exactlyOnePage := append([]IssueLinkType{}, manyOthers[:issueLinkTypePageSize]...)
+	onLaterPage := append(append([]IssueLinkType{}, manyOthers...), IssueLinkType{ID: testIssueLinkTypeIDClient, Name: testIssueLinkTypeNameClient})
+
+	tests := []struct {
+		name         string
+		handler      http.HandlerFunc
+		lookup       string
+		wantID       string
+		wantErr      bool
+		wantNotFound bool
+	}{
+		{
+			name:    "returns the exact match",
+			handler: issueLinkTypePageHandler(t, []IssueLinkType{{ID: "80-0", Name: "Relates"}, {ID: testIssueLinkTypeIDClient, Name: testIssueLinkTypeNameClient}}),
+			lookup:  testIssueLinkTypeNameClient,
+			wantID:  testIssueLinkTypeIDClient,
+		},
+		{
+			name:    "finds a match on a later page",
+			handler: issueLinkTypePageHandler(t, onLaterPage),
+			lookup:  testIssueLinkTypeNameClient,
+			wantID:  testIssueLinkTypeIDClient,
+		},
+		{
+			name:    "prefers the exact match over a case-insensitive one",
+			handler: issueLinkTypePageHandler(t, []IssueLinkType{{ID: "80-0", Name: "depend"}, {ID: testIssueLinkTypeIDClient, Name: testIssueLinkTypeNameClient}}),
+			lookup:  testIssueLinkTypeNameClient,
+			wantID:  testIssueLinkTypeIDClient,
+		},
+		{
+			name:         "does not match a name that differs only in case",
+			handler:      issueLinkTypePageHandler(t, []IssueLinkType{{ID: "80-0", Name: "depend"}}),
+			lookup:       testIssueLinkTypeNameClient,
+			wantErr:      true,
+			wantNotFound: true,
+		},
+		{
+			name:         "reports not found after a full page and an empty one",
+			handler:      issueLinkTypePageHandler(t, exactlyOnePage),
+			lookup:       testIssueLinkTypeNameClient,
+			wantErr:      true,
+			wantNotFound: true,
+		},
+		{
+			name:         "reports not found when there is no such link type",
+			handler:      issueLinkTypePageHandler(t, []IssueLinkType{{ID: "80-0", Name: "Relates"}}),
+			lookup:       testIssueLinkTypeNameClient,
+			wantErr:      true,
+			wantNotFound: true,
+		},
+		{
+			name:    testCaseServerFailure,
+			handler: func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusInternalServerError) },
+			lookup:  testIssueLinkTypeNameClient,
+			wantErr: true,
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			client, server := newTestClient(t, tc.handler)
+			defer server.Close()
+
+			got, err := client.GetIssueLinkTypeByName(context.Background(), tc.lookup)
+			if checkErr(t, err, tc.wantErr) {
+				if IsNotFound(err) != tc.wantNotFound {
+					t.Fatalf("IsNotFound(%v) = %t, want %t", err, IsNotFound(err), tc.wantNotFound)
+				}
+				return
+			}
+			if got.ID != tc.wantID {
+				t.Fatalf("got ID %q, want %q", got.ID, tc.wantID)
+			}
+		})
+	}
+}
+
+// TestIssueLinkTypeWritesSendFalseFlags checks that a write turns a flag off:
+// directed and aggregation must be in the body even when they are false.
+func TestIssueLinkTypeWritesSendFalseFlags(t *testing.T) {
+	t.Parallel()
+
+	writes := []struct {
+		name string
+		want bool
+		call func(*Client, bool) error
+	}{}
+	for _, want := range []bool{false, true} {
+		lt := IssueLinkType{Name: testIssueLinkTypeNameClient, Directed: want, Aggregation: want}
+		writes = append(writes,
+			struct {
+				name string
+				want bool
+				call func(*Client, bool) error
+			}{fmt.Sprintf("create %t", want), want, func(c *Client, _ bool) error {
+				_, err := c.CreateIssueLinkType(context.Background(), lt)
+				return err
+			}},
+			struct {
+				name string
+				want bool
+				call func(*Client, bool) error
+			}{fmt.Sprintf("update %t", want), want, func(c *Client, _ bool) error {
+				_, err := c.UpdateIssueLinkType(context.Background(), testIssueLinkTypeIDClient, lt)
+				return err
+			}},
+		)
+	}
+
+	for _, tc := range writes {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			var sent map[string]any
+			client, server := newTestClient(t, func(w http.ResponseWriter, r *http.Request) {
+				raw, err := io.ReadAll(r.Body)
+				if err != nil {
+					t.Errorf("read body: %v", err)
+				}
+				if err := json.Unmarshal(raw, &sent); err != nil {
+					t.Errorf("decode body %s: %v", raw, err)
+				}
+				encodeJSON(t, w, IssueLinkType{ID: testIssueLinkTypeIDClient})
+			})
+			defer server.Close()
+
+			if err := tc.call(client, tc.want); err != nil {
+				t.Fatalf(fmtUnexpectedError, err)
+			}
+			for _, key := range []string{"directed", "aggregation"} {
+				if value, ok := sent[key]; !ok || value != tc.want {
+					t.Errorf("body %v: %s = %v (present: %t), want %t", sent, key, value, ok, tc.want)
+				}
 			}
 		})
 	}
