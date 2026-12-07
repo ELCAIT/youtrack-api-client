@@ -1,3 +1,20 @@
+## 1.18.0
+FEATURES:
+- `GetIssueLinkTypeByName` returns the issue link type with exactly the given name. It reads every page of link types
+  (100 at a time), and a name that differs only in case is not a match, unlike the bundle `...ByName` lookups, because
+  callers take the result over and update it. The error satisfies `IsNotFound` when there is no match.
+- `ReplaceIssueLinkType` updates a link type and always sends `directed` and `aggregation`, so `false` turns a flag
+  off. `UpdateIssueLinkType` leaves a `false` flag out, so it can never turn one off. Its behaviour is unchanged so
+  that partial updates keep working. Pass `ReplaceIssueLinkType` the complete link type (for example one read with
+  `GetIssueLinkTypeByID`), because a bare struct turns both flags off.
+
+BUG FIXES:
+- `Version` is now `1.18.0`; it had not been bumped for 1.17.0 and still reported `1.16.0` in the User-Agent.
+
+IMPROVEMENTS:
+- `CreateIssueLinkType` always sends `directed` and `aggregation`. YouTrack defaults both to `false`, so a created
+  link type is the same as before; the flags are now explicit rather than left to the server default.
+
 ## 1.17.0
 FEATURES:
 - Project templates: `CreateProjectFromTemplate` creates a project from `ProjectTemplateDefault`, `ProjectTemplateScrum`,
