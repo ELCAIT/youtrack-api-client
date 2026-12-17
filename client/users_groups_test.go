@@ -5,6 +5,7 @@ import (
 	"io"
 	"net/http"
 	"reflect"
+	"strconv"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -837,5 +838,135 @@ func TestCustomerGroupKind(t *testing.T) {
 				t.Fatalf("IsCustomerGroup = %v, want %v", group.IsCustomerGroup, tc.wantResponse)
 			}
 		})
+	}
+}
+
+// --- ListGroupUsers ---
+
+func TestListGroupUsers(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name      string
+		top, skip int
+		wantTop   string
+		wantSkip  string
+	}{
+		{name: "explicit page", top: 10, skip: 20, wantTop: "10", wantSkip: "20"},
+		{name: "server default page", top: 0, skip: 0, wantTop: "", wantSkip: ""},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			client, server := newTestClient(t, func(w http.ResponseWriter, r *http.Request) {
+				if r.Method != httpMethodGet {
+					t.Errorf(fmtUnexpectedMethod, r.Method, httpMethodGet)
+				}
+				if want := "/" + youtrackGroupsAPIPath + "/" + testGroupID + "/" + groupUsersSegment; r.URL.Path != want {
+					t.Errorf(fmtUnexpectedPath, r.URL.Path)
+				}
+				q := r.URL.Query()
+				if q.Get("$top") != tc.wantTop || q.Get("$skip") != tc.wantSkip {
+					t.Errorf("unexpected pagination: %s", r.URL.RawQuery)
+				}
+				if q.Get("fields") != groupUserFields {
+					t.Errorf(fmtUnexpectedFields, q.Get("fields"))
+				}
+				encodeJSON(t, w, []User{{ID: testUserID, Login: testUserLogin, Email: testUserEmail, Banned: true}})
+			})
+			defer server.Close()
+
+			got, err := client.ListGroupUsers(context.Background(), testGroupID, tc.top, tc.skip)
+			if checkErr(t, err, false) {
+				return
+			}
+			want := []User{{ID: testUserID, Login: testUserLogin, Email: testUserEmail, Banned: true}}
+			if !reflect.DeepEqual(got, want) {
+				t.Fatalf("got %+v, want %+v", got, want)
+			}
+		})
+	}
+}
+
+func TestListGroupUsersErrors(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name         string
+		groupID      string
+		status       int
+		wantNotFound bool
+		wantRequest  bool
+	}{
+		{name: "empty group id", groupID: " "},
+		{name: "missing group", groupID: testGroupID, status: http.StatusNotFound, wantNotFound: true, wantRequest: true},
+		{name: "server error", groupID: testGroupID, status: http.StatusInternalServerError, wantRequest: true},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			var requests int32
+			client, server := newTestClient(t, func(w http.ResponseWriter, _ *http.Request) {
+				atomic.AddInt32(&requests, 1)
+				w.WriteHeader(tc.status)
+			})
+			defer server.Close()
+
+			_, err := client.ListGroupUsers(context.Background(), tc.groupID, 0, 0)
+			if err == nil {
+				t.Fatal(errExpectedError)
+			}
+			if got := IsNotFoundError(err); got != tc.wantNotFound {
+				t.Errorf("IsNotFoundError = %v, want %v (%v)", got, tc.wantNotFound, err)
+			}
+			if got := atomic.LoadInt32(&requests) > 0; got != tc.wantRequest {
+				t.Errorf("request sent = %v, want %v", got, tc.wantRequest)
+			}
+		})
+	}
+}
+
+func TestListAllGroupUsers(t *testing.T) {
+	t.Parallel()
+
+	const total = defaultPageSize + 5
+	var requests int32
+	client, server := newTestClient(t, func(w http.ResponseWriter, r *http.Request) {
+		atomic.AddInt32(&requests, 1)
+		if !strings.HasSuffix(r.URL.Path, "/"+testGroupID+"/"+groupUsersSegment) {
+			t.Errorf(fmtUnexpectedPath, r.URL.Path)
+		}
+		q := r.URL.Query()
+		if q.Get("$top") != strconv.Itoa(defaultPageSize) {
+			t.Errorf("unexpected $top: %s", r.URL.RawQuery)
+		}
+		skip := 0
+		if v := q.Get("$skip"); v != "" {
+			var err error
+			if skip, err = strconv.Atoi(v); err != nil || skip != defaultPageSize {
+				t.Errorf("unexpected $skip: %s", r.URL.RawQuery)
+			}
+		}
+		page := []User{}
+		for i := skip; i < skip+defaultPageSize && i < total; i++ {
+			page = append(page, User{ID: "1-" + strconv.Itoa(i)})
+		}
+		encodeJSON(t, w, page)
+	})
+	defer server.Close()
+
+	got, err := client.ListAllGroupUsers(context.Background(), testGroupID)
+	if checkErr(t, err, false) {
+		return
+	}
+	if len(got) != total {
+		t.Errorf("got %d users, want %d", len(got), total)
+	}
+	if n := atomic.LoadInt32(&requests); n != 2 {
+		t.Errorf("sent %d requests, want 2", n)
 	}
 }

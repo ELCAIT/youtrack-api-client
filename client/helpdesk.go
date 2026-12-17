@@ -70,7 +70,7 @@ func (c *Client) addHelpdeskGroup(ctx context.Context, projectID, list, groupID,
 	if err := requireID("project", projectID); err != nil {
 		return err
 	}
-	if err := requireID("group", groupID); err != nil {
+	if err := requireID(groupIDKind, groupID); err != nil {
 		return err
 	}
 
@@ -85,7 +85,7 @@ func (c *Client) removeHelpdeskGroup(ctx context.Context, projectID, list, group
 	if err := requireID("project", projectID); err != nil {
 		return err
 	}
-	if err := requireID("group", groupID); err != nil {
+	if err := requireID(groupIDKind, groupID); err != nil {
 		return err
 	}
 

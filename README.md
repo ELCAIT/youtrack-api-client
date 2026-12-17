@@ -115,10 +115,11 @@ default:
 Two further notes for controllers:
 
 - **Reconcile against the whole collection.** Use the `ListAll*` methods
-  (`ListAllProjects`, `ListAllUsers`, `ListAllGroups`, `ListAllYoutrackRoles`,
-  `ListAllAssignedRoles`, `ListAllServices`, `ListAllApps`) rather than a single
-  paginated `List*` call. Acting on only the first page makes a controller
-  converge toward deleting everything it could not see.
+  (`ListAllProjects`, `ListAllUsers`, `ListAllGroups`, `ListAllGroupUsers`,
+  `ListAllYoutrackRoles`, `ListAllAssignedRoles`, `ListAllServices`,
+  `ListAllApps`) rather than a single paginated `List*` call. Acting on only the
+  first page makes a controller converge toward deleting everything it could not
+  see.
 - **Writes never block on a fixed sleep.** Several YouTrack settings endpoints
   acknowledge a write before applying it, so the matching `Update*` methods poll
   the read-back until it reflects the write, bounded by an internal timeout

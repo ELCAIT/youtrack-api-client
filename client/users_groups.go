@@ -25,6 +25,14 @@ const (
 	allYoutrackGroups     = pathWithFieldsFormat
 	specificYoutrackGroup = "%s/%s/%s?%s"
 
+	// groupIDKind names a group id in the error of requireID.
+	groupIDKind = "group"
+	// groupUsersSegment is the sub-resource of a group that lists its members.
+	groupUsersSegment = "users"
+	// groupUserFields are the user attributes ListGroupUsers reads, so a caller
+	// can act on the members (email, banned) without reading each user again.
+	groupUserFields = "id,ringId,login,fullName,email,banned"
+
 	// userGroupLookupPageSize is the page size used when paging through users/groups
 	// to find an exact match by login or name.
 	userGroupLookupPageSize = 100
@@ -182,6 +190,28 @@ func (c *Client) GetGroupByID(ctx context.Context, groupID string) (*NestedGroup
 	}
 
 	return &group, nil
+}
+
+// ListGroupUsers returns one page of the members of a group, including the
+// members of its subgroups, with their email and banned status. Pass 0 for top
+// and skip to use the server's default pagination; ListAllGroupUsers reads
+// every page.
+//
+// It reads the documented /api/groups/{id}/users sub-resource, which pages with
+// $top and $skip; the users field of GetGroupByID is a nested collection that
+// cannot be paged.
+func (c *Client) ListGroupUsers(ctx context.Context, groupID string, top, skip int) ([]User, error) {
+	if err := requireID(groupIDKind, groupID); err != nil {
+		return nil, err
+	}
+
+	endpoint := c.buildURL(youtrackGroupsAPIPath, []string{groupID, groupUsersSegment}, paginatedQuery(groupUserFields, top, skip))
+	users, err := sendAndDecode[[]User](ctx, c, httpMethodGet, endpoint, nil, "list group users")
+	if err != nil {
+		return nil, err
+	}
+
+	return *users, nil
 }
 
 // UpdateGroup updates an existing YouTrack group by ID. group.IsCustomerGroup

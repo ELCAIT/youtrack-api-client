@@ -92,6 +92,14 @@ func (c *Client) ListAllGroups(ctx context.Context) ([]Holder, error) {
 	return listAll(ctx, defaultPageSize, c.ListGroups)
 }
 
+// ListAllGroupUsers returns every member of a group, including the members of
+// its subgroups, paging until the list is exhausted.
+func (c *Client) ListAllGroupUsers(ctx context.Context, groupID string) ([]User, error) {
+	return listAll(ctx, defaultPageSize, func(ctx context.Context, top, skip int) ([]User, error) {
+		return c.ListGroupUsers(ctx, groupID, top, skip)
+	})
+}
+
 // ListAllMailboxes returns every mailbox, paging until the list is exhausted.
 func (c *Client) ListAllMailboxes(ctx context.Context) ([]Mailbox, error) {
 	return listAll(ctx, defaultPageSize, c.ListMailboxes)
