@@ -177,6 +177,28 @@ func addUserAndAssertMembership(t *testing.T, ctx context.Context, client *Clien
 	if !containsUserID(groupAfterAdd, userID) {
 		t.Fatalf("user %s not found in group %s after add", userID, groupID)
 	}
+
+	assertListedGroupUser(t, ctx, client, groupID, userID)
+}
+
+// assertListedGroupUser checks that ListAllGroupUsers returns the user with the
+// attributes it promises, not zero values.
+func assertListedGroupUser(t *testing.T, ctx context.Context, client *Client, groupID, userID string) {
+	t.Helper()
+
+	users, err := client.ListAllGroupUsers(ctx, groupID)
+	if err != nil {
+		t.Fatalf("failed to list group users: %v", err)
+	}
+	for _, u := range users {
+		if u.ID == userID {
+			if u.Login == "" || u.Email == "" {
+				t.Fatalf("group user %s listed without login or email: %+v", userID, u)
+			}
+			return
+		}
+	}
+	t.Fatalf("user %s not listed by ListAllGroupUsers in group %s", userID, groupID)
 }
 
 func removeUserAndAssertMembershipGone(t *testing.T, ctx context.Context, client *Client, groupID, userRef, userID string) {
@@ -328,9 +350,33 @@ func TestIntegrationHubUserGroupMembershipLifecycle(t *testing.T) {
 		removeUserAndAssertMembershipGone(t, ctx, client, createdGroup.ID, userRef, createdUser.ID)
 	}
 
+	assertSubgroupMemberListed(t, ctx, client, createdGroup.ID, createdUser.ID, stamp)
+
 	deleteUserOrFail(t, ctx, client, createdUser.ID)
 	createdUser = nil
 
 	deleteGroupOrFail(t, ctx, client, createdGroup.ID)
 	createdGroup = nil
+}
+
+// assertSubgroupMemberListed checks that ListAllGroupUsers on a group returns a
+// user who is only a member of one of its subgroups.
+func assertSubgroupMemberListed(t *testing.T, ctx context.Context, client *Client, parentID, userID, stamp string) {
+	t.Helper()
+
+	child, err := client.CreateGroup(ctx, NestedGroup{Name: "it-sync-subgroup-" + stamp, ParentGroup: &NestedGroup{ID: parentID}})
+	if err != nil {
+		t.Fatalf("failed to create subgroup: %v", err)
+	}
+	// Registered after the parent's cleanup, so it runs first: a group with a
+	// subgroup cannot be deleted.
+	registerCleanupGroup(t, client, &child)
+
+	if err := client.AddUserToGroup(ctx, child.ID, userID); err != nil {
+		t.Fatalf("failed to add user to subgroup: %v", err)
+	}
+	assertListedGroupUser(t, ctx, client, parentID, userID)
+
+	deleteGroupOrFail(t, ctx, client, child.ID)
+	child = nil
 }

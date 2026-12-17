@@ -1,3 +1,9 @@
+## 1.19.0
+FEATURES:
+- `ListGroupUsers` and `ListAllGroupUsers` read the members of a group, including members of its subgroups, from the
+  documented `/api/groups/{id}/users` endpoint. Each user includes `email` and `banned`, so callers need no
+  `GetUserByID` per member.
+
 ## 1.18.0
 FEATURES:
 - `GetIssueLinkTypeByName` returns the issue link type with exactly the given name. It reads every page of link types
